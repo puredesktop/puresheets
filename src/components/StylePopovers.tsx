@@ -462,6 +462,11 @@ const ColorLabel = styled.label`
     transform: translateX(-50%);
     white-space: nowrap;
   }
+
+  @media (max-width: 768px), (pointer: coarse) {
+    min-width: 44px;
+    height: 44px;
+  }
 `
 
 const ColorBar = styled.span<{ $color: string }>`

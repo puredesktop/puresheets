@@ -8,27 +8,36 @@
 
 /* The held look for PureSheets, held in a page (useCompactInRoom). The frame carries data-compact-room only then, and every
    rule here starts from it, so with compact off nothing in this file applies. Only the shell's own bars change; the grid
-   is Univer's and stays as it is. Calm enterprise software: one white surface, 1px hairlines (#dde1e7), no tints,
-   pills or shadows, corners 3px at most, sans type. Formula text keeps its mono face because it is code. */
+   is Univer's and stays as it is. Calm enterprise software: one surface, 1px hairlines, no tints, pills or shadows,
+   corners 3px at most, sans type. Formula text keeps its mono face because it is code.
+
+   Colours read the theme's surface and hairline roles first, with the held white/grey values only as the last fallback,
+   so a surface palette (Sepia: [data-platform-surface-palette='sepia']) paints its own warm surfaces here instead of
+   being overridden with pure white. */
+[data-compact-room] {
+  --ps-held-surface: var(--ps-surface, var(--platform-colors-surface, light-dark(#ffffff, #1c1c1c)));
+  --ps-held-divider: var(--platform-colors-divider, light-dark(#dde1e7, #3a3a3a));
+  --ps-held-border: var(--platform-colors-border, light-dark(#cdd1d7, #4a4a4a));
+}
 
 [data-compact-room],
 [data-compact-room] [class*='PureSheetsShell__Shell-'] {
-  background: light-dark(#ffffff, #1c1c1c);
+  background: var(--ps-held-surface);
 }
 
-/* Formula bar: white, one hairline under it, fields 28px with a 1px border. */
+/* Formula bar: the surface, one hairline under it, fields 28px with a 1px border. */
 [data-compact-room] [class*='FormulaBar__Bar-'] {
   padding-block: 6px;
-  border-bottom: 1px solid light-dark(#dde1e7, #3a3a3a);
-  background: light-dark(#ffffff, #1c1c1c);
+  border-bottom: 1px solid var(--ps-held-divider);
+  background: var(--ps-held-surface);
 }
 [data-compact-room] [class*='FormulaBar__Bar-'] [data-chrome='field'],
 [data-compact-room] [class*='FormulaBar__Bar-'] input {
   height: 28px;
   min-height: 28px;
   border-radius: 3px;
-  border-color: light-dark(#cdd1d7, #4a4a4a);
-  background: light-dark(#ffffff, #1c1c1c);
+  border-color: var(--ps-held-border);
+  background: var(--ps-held-surface);
   box-shadow: none;
 }
 [data-compact-room] [class*='FormulaBar__Bar-'] [class*='FormulaBar__CellReference-'][data-chrome='field'] {
@@ -38,11 +47,11 @@
   font-weight: 500;
 }
 
-/* Sheet tabs and the status line: white, one hairline above, flat tabs. */
+/* Sheet tabs and the status line: the surface, one hairline above, flat tabs. */
 [data-compact-room] [class*='SheetTabsBar__BottomBar-'] {
   padding-block: 5px;
-  border-top: 1px solid light-dark(#dde1e7, #3a3a3a);
-  background: light-dark(#ffffff, #1c1c1c);
+  border-top: 1px solid var(--ps-held-divider);
+  background: var(--ps-held-surface);
   box-shadow: none;
 }
 [data-compact-room] [class*='SheetTabsBar__SheetTab-'] {
@@ -52,10 +61,15 @@
 }
 [data-compact-room] [class*='SheetTabsBar__SheetTab-'][aria-selected='true'],
 [data-compact-room] [class*='SheetTabsBar__SheetTab-'][aria-current='true'] {
-  border-color: light-dark(#cdd1d7, #4a4a4a);
-  background: light-dark(#ffffff, #1c1c1c);
+  border-color: var(--ps-held-border);
+  background: var(--ps-held-surface);
   color: light-dark(#2f5d8c, #7fafe3);
   font-weight: 600;
+}
+/* Sepia: the selected tab takes the palette's accent ink rather than the held blue. */
+[data-platform-surface-palette='sepia'][data-compact-room]:not([data-platform-theme='dark']) [class*='SheetTabsBar__SheetTab-']:is([aria-selected='true'], [aria-current='true']),
+[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) [data-compact-room] [class*='SheetTabsBar__SheetTab-']:is([aria-selected='true'], [aria-current='true']) {
+  color: #6e4400;
 }
 [data-compact-room] [class*='SheetTabsBar__BottomBar-'] button {
   border-radius: 3px;

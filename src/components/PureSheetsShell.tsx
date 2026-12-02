@@ -3792,12 +3792,11 @@ export function PureSheetsShell({
       inert={switching || undefined}
       aria-busy={switching}
       data-compact-room={compact || undefined}
-      headerDocumentName={
-        document.metadata.title?.trim() ||
-        (lifecycle.doc.path
-          ? lifecycle.doc.path.split(/[\\/]/).pop()
-          : undefined)
-      }
+      // One name on screen: the workbook title in the command bar (the editable
+      // naming surface, and the only place to rename) already shows it, so the
+      // header's switcher keeps its plain "Documents" label instead of repeating
+      // it a row above. (Compact hides both headers, so it needs no name here.)
+      headerDocumentName={undefined}
       headerActions={
         <DocumentHeaderActions
           lifecycle={lifecycle}
@@ -4407,6 +4406,11 @@ const Shell = styled.div`
   color: var(--sheets-ink);
   font-family: var(--platform-typography-font-family);
   font-size: var(--pure-chrome-ui-size);
+  /* Wide rows scroll inside their own strips; the page itself never scrolls sideways. */
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  overflow-x: clip;
 `
 
 // The document title and grouped commands share a full-width, quiet header.
@@ -4420,6 +4424,14 @@ const TopBar = styled.header`
   padding: 14px var(--pure-chrome-inset) 12px;
   border-bottom: 1px solid var(--pure-chrome-line);
   background: var(--pure-chrome-bar);
+  min-width: 0;
+
+  /* Phone widths: the title gets its own short line, then the tabs and the tools each run as one scrolling strip. */
+  @media (max-width: 768px) {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+    padding: 6px var(--pure-chrome-inset) 4px;
+  }
 `
 
 /* The title is as wide as its words, closed by a hairline, so the tabs start right after it rather than floating mid-bar. */
@@ -4427,6 +4439,11 @@ const TitleBlock = styled.div`
   min-width: 0;
   padding-right: 20px;
   border-right: 1px solid var(--pure-chrome-line);
+
+  @media (max-width: 768px) {
+    padding-right: 0;
+    border-right: 0;
+  }
 `
 
 const FileNameInput = styled.input`
@@ -4446,6 +4463,11 @@ const FileNameInput = styled.input`
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
+
+  @media (max-width: 768px) {
+    max-width: 100%;
+    font-size: 15px;
+  }
 
   &:hover,
   &:focus {

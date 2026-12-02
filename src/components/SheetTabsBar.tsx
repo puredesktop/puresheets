@@ -129,7 +129,7 @@ export function SheetTabsBar({
   }, [contextMenu, switcherOpen])
   return (
     <BottomBar $compact={compact}>
-      <SheetTabs aria-label="Sheet tabs">
+      <SheetTabs aria-label="Sheet tabs" data-ps-touch-zone="">
         <AddSheetButton
           type="button"
           title="Add sheet"
@@ -484,6 +484,19 @@ const SheetTabs = styled.div`
   min-width: 0;
   overflow: auto;
   align-items: center;
+
+  /* Phone widths: one sideways-scrolling strip with no scrollbar chrome. */
+  @media (max-width: 768px) {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+    &::-webkit-scrollbar {
+      display: none;
+    }
+  }
 `
 
 const SwitcherWrap = styled.div`
@@ -519,6 +532,10 @@ const SheetTab = styled.button<{ $active?: boolean; $tabColor?: string }>`
   &:focus-visible {
     outline: 2px solid var(--sheets-accent);
     outline-offset: -2px;
+  }
+
+  @media (max-width: 768px), (pointer: coarse) {
+    min-height: 44px;
   }
 `
 

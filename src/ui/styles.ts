@@ -17,6 +17,8 @@ import { PALETTE_DARK, PALETTE_LIGHT } from './palette.generated'
  */
 
 const NEUTRAL_LIGHT = `--n-ground: #eef0f2; --n-panel: #f6f7f8; --n-sheet: #ffffff; --n-hover: #eef0f2; --n-selected: #e6e8eb; --n-line: #c8ccd2; --n-fence: #e2e5e8; --n-strong: #8d939b; --n-ink: #14171a; --n-soft: #474c54; --n-faint: #666c75; --n-disabled: #8d939b; --n-text-selection: #d3d7dc; --n-btn-line: #c3c8cf; --n-btn-foot: #a7adb5; --n-zebra: rgb(0 0 0 / 0.025);`
+/** Sepia (light): the same ladder, warmed to the platform's sepia palette (surface #fcf8ef, paper #f4ecd8, ink #33260f). */
+const NEUTRAL_SEPIA = `--n-ground: #f4ecd8; --n-panel: #f8f1e2; --n-sheet: #fcf8ef; --n-hover: #f4ecd8; --n-selected: #ecdfc3; --n-line: #d9cba9; --n-fence: #e7dcc4; --n-strong: #9a8460; --n-ink: #33260f; --n-soft: #5e4a2f; --n-faint: #76603f; --n-disabled: #9a8460; --n-text-selection: #e6d6b2; --n-btn-line: #d6c7a4; --n-btn-foot: #bba983; --n-zebra: rgb(90 60 10 / 0.035);`
 const NEUTRAL_DARK = `--n-ground: #141414; --n-panel: #212121; --n-sheet: #1c1c1c; --n-hover: #262626; --n-selected: #303030; --n-line: #3a3a3a; --n-fence: #2b2b2b; --n-strong: #6e6e6e; --n-ink: #ededed; --n-soft: #c2c2c2; --n-faint: #9c9c9c; --n-disabled: #7d7d7d; --n-text-selection: #4a4a4a; --n-btn-line: #3a3a3a; --n-btn-foot: #5a5a5a; --n-zebra: rgb(255 255 255 / 0.03);`
 
 /** Sheets' colour on everything the frame draws in the app's colour: the wordmark, the desk dot, the main action. */
@@ -199,6 +201,9 @@ export const selectedRow = css`
 
 
 export const SheetsStyles = createGlobalStyle`
+  /* The page never shifts sideways when a panel's scrollbar comes and goes. */
+  html { scrollbar-gutter: stable; }
+
   :root {
     ${PALETTE_DARK} ${NEUTRAL_DARK}
     /* needs you: amber at full strength, with dark words on it, so it can't be taken for anything of Sheets' */
@@ -208,6 +213,11 @@ export const SheetsStyles = createGlobalStyle`
   }
   :root:not([data-platform-theme='dark']) { ${PALETTE_LIGHT} ${NEUTRAL_LIGHT} }
   :root body { ${ROLES} }
+  /* Sepia: the neutral ladder warms and every role is restated where the palette is named (the document or the frame), so
+     surfaces, bars and hairlines paint sepia instead of the held white. Dark sepia keeps the held dark greys. */
+  :root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) { ${NEUTRAL_SEPIA} }
+  :root[data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) body,
+  :root body [data-platform-surface-palette='sepia']:not([data-platform-theme='dark']) { ${NEUTRAL_SEPIA} ${ROLES} }
   /* The frame again: the platform names this app's colour on [data-app] too. */
   :root [data-app] { ${FRAME} }
 
@@ -304,4 +314,34 @@ export const SheetsStyles = createGlobalStyle`
   /* Dots are small squares. */
   :root:root body [class*='AppHeader__HomeDot-'] { border-radius: 1px; }
   :root input[type='checkbox'] { accent-color: var(--p-text); }
+
+  /* Phone widths and touch: every control in the ribbon and the sheet tabs is a 44px target. Desktop keeps its 28px tools. */
+  @media (max-width: 768px), (pointer: coarse) {
+    :root:root body [data-ps-touch-zone] :is([data-chrome='toolbar-control'], [data-chrome='toolbar-select'], [role='tab']) {
+      min-height: 44px;
+    }
+    :root:root body [data-ps-touch-zone] [data-ps-icon-button] {
+      min-width: 44px;
+    }
+  }
+
+  /* Phone widths: the ribbon rows scroll sideways, which would clip the popovers anchored inside them, so they open as a
+     sheet along the bottom of the window instead. */
+  @media (max-width: 768px) {
+    :root:root body [data-ps-ribbon-strip] :is(
+      [class*='StylePopovers__Popover-'],
+      [class*='DataRuleControls__Panel-'],
+      [class*='SmartFilterPopover__Panel-'],
+      [class*='SortAndTransformPopovers__Panel-']
+    ) {
+      position: fixed;
+      inset: auto 8px max(8px, env(safe-area-inset-bottom)) 8px;
+      z-index: 200;
+      width: auto;
+      max-width: none;
+      max-height: min(70vh, 520px);
+      overflow-y: auto;
+      overscroll-behavior: contain;
+    }
+  }
 `

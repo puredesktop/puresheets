@@ -283,7 +283,9 @@ export function FormulaBar({
       />
 
       <FormulaStack>
-        <FormulaMark aria-hidden="true">ƒx</FormulaMark>
+        <FormulaMark aria-hidden="true" $expanded={expanded}>
+          ƒx
+        </FormulaMark>
         {!expanded && isFormula && (
           <HighlightMirror ref={mirrorRef} aria-hidden="true">
             {referenceTokens.map((refToken, index) =>
@@ -576,14 +578,24 @@ const NamesItem = styled.button`
   }
 `
 
-const FormulaMark = styled.span`
+/* Centred on the field it labels: it spans the input's full height (the stack is
+   exactly the input when collapsed) and flex-centres a 1-line box, so it never
+   rides down onto the bar's bottom hairline whatever the field height. Expanded,
+   it stays on the textarea's first line. */
+const FormulaMark = styled.span<{ $expanded?: boolean }>`
   position: absolute;
   left: 11px;
-  top: 15px;
-  transform: translateY(-50%);
+  top: 0;
+  bottom: ${({ $expanded }) => ($expanded ? 'auto' : '0')};
+  height: ${({ $expanded }) =>
+    $expanded ? 'var(--pure-chrome-field-height, 30px)' : 'auto'};
   z-index: 2;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  padding: 0 0 1px;
   color: var(--pure-chrome-muted);
-  font: italic 15px Georgia, serif;
+  font: italic 14px/1 Georgia, serif;
   pointer-events: none;
 `
 

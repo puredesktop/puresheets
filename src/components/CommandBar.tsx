@@ -472,7 +472,7 @@ export function CommandBar({
 
   return (
     <Toolbar aria-label="Spreadsheet toolbar">
-      <ToolbarHeader>
+      <ToolbarHeader data-ps-ribbon-strip="" data-ps-touch-zone="">
         <Sections role="tablist" aria-label="Spreadsheet tools">
           {(['Format', 'Data', 'Edit'] as const).map((name, index, names) => (
             <SectionButton
@@ -566,6 +566,8 @@ export function CommandBar({
       </ToolbarHeader>
 
       <ToolbarRow
+        data-ps-ribbon-strip=""
+        data-ps-touch-zone=""
         role="tabpanel"
         id={`${toolbarId}-Format-panel`}
         aria-labelledby={`${toolbarId}-Format-tab`}
@@ -791,6 +793,8 @@ export function CommandBar({
       </ToolbarRow>
 
       <ToolbarRow
+        data-ps-ribbon-strip=""
+        data-ps-touch-zone=""
         role="tabpanel"
         id={`${toolbarId}-Data-panel`}
         aria-labelledby={`${toolbarId}-Data-tab`}
@@ -977,6 +981,8 @@ export function CommandBar({
       </ToolbarRow>
 
       <ToolbarRow
+        data-ps-ribbon-strip=""
+        data-ps-touch-zone=""
         role="tabpanel"
         id={`${toolbarId}-Edit-panel`}
         aria-labelledby={`${toolbarId}-Edit-tab`}
@@ -1151,6 +1157,8 @@ export function CommandBar({
       </ToolbarRow>
 
       <FindBox
+        data-ps-ribbon-strip=""
+        data-ps-touch-zone=""
         id={`${toolbarId}-find`}
         hidden={!findOpen}
         onKeyDown={event => {
@@ -1278,6 +1286,26 @@ const Toolbar = styled.div`
   display: contents;
 `
 
+/* Below 769px every ribbon line is one row that scrolls sideways (no wrapping into a tall stack, nothing clipped at the
+   right edge). Each item keeps its size; the strip scrolls, the page does not. */
+const MOBILE = '@media (max-width: 768px)'
+const scrollStrip = `
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  min-width: 0;
+  max-width: 100%;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+  & > * {
+    flex-shrink: 0;
+  }
+`
+
 const ToolbarHeader = styled.div`
   grid-column: 2;
   display: flex;
@@ -1285,6 +1313,13 @@ const ToolbarHeader = styled.div`
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+
+  ${MOBILE} {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+    gap: 12px;
+    ${scrollStrip}
+  }
 `
 
 const Sections = styled.div`
@@ -1341,6 +1376,12 @@ const ToolbarRow = styled.div`
   &[hidden] {
     display: none;
   }
+
+  ${MOBILE} {
+    ${scrollStrip}
+    /* Room for the comment/agent count badges, which sit 3px outside their button. */
+    padding-block: 3px;
+  }
 `
 
 const ToolbarGroup = styled.div`
@@ -1349,6 +1390,14 @@ const ToolbarGroup = styled.div`
   gap: 3px;
   align-items: center;
   min-width: 0;
+
+  ${MOBILE} {
+    flex-wrap: nowrap;
+    flex-shrink: 0;
+    & > * {
+      flex-shrink: 0;
+    }
+  }
 `
 
 const FindBox = styled.div`
@@ -1363,6 +1412,10 @@ const FindBox = styled.div`
   gap: 4px;
   align-items: center;
   min-width: 0;
+
+  ${MOBILE} {
+    ${scrollStrip}
+  }
 `
 
 const FindActionButton = styled(ToolTextButton)``
@@ -1385,6 +1438,10 @@ const FindInput = styled.input.attrs(selectChrome)`
   @media (max-width: 720px) {
     width: 96px;
   }
+
+  @media (max-width: 768px), (pointer: coarse) {
+    min-height: 44px;
+  }
 `
 
 const FilterControls = styled.div`
@@ -1392,6 +1449,10 @@ const FilterControls = styled.div`
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+
+  ${MOBILE} {
+    flex-wrap: nowrap;
+  }
 `
 
 const FilterColumnChip = styled.span`
@@ -1422,5 +1483,10 @@ const HeaderCheck = styled.label`
   input {
     margin: 0;
     cursor: pointer;
+  }
+
+  @media (max-width: 768px), (pointer: coarse) {
+    min-height: 44px;
+    padding-inline: 4px;
   }
 `

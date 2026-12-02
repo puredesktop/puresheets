@@ -16,7 +16,13 @@ const chrome = (kind: string): Record<string, string> => ({
   'data-chrome': kind,
 })
 
-export const IconButton = styled.button.attrs(chrome('toolbar-control'))`
+/** Icon-only: data-ps-icon-button lets touch layouts square it up to a 44px target. */
+const iconChrome: Record<string, string> = {
+  ...chrome('toolbar-control'),
+  'data-ps-icon-button': '',
+}
+
+export const IconButton = styled.button.attrs(iconChrome)`
   position: relative;
   &&[aria-pressed='true'] {
     background: var(--sheets-accent-bg);
