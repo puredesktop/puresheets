@@ -146,8 +146,12 @@ export function InspectorRail({
   onApplyProposal?: (proposal: SheetProposal) => {
     appliedCount: number
     skippedLockedCells: string[]
+    staleReason?: string
   }
-  onRevertProposal?: (proposal: SheetProposal) => void
+  onRevertProposal?: (proposal: SheetProposal) => {
+    revertedCount: number
+    conflictReason?: string
+  }
   onRevertAgentEntry: (entry: AgentLogEntry) => void
 }): React.ReactElement {
   // CF builder state
@@ -789,7 +793,9 @@ export function InspectorRail({
                 onApplyProposal ??
                 (() => ({ appliedCount: 0, skippedLockedCells: [] }))
               }
-              onRevertProposal={onRevertProposal ?? (() => {})}
+              onRevertProposal={
+                onRevertProposal ?? (() => ({ revertedCount: 0 }))
+              }
               onJumpToCell={onJumpToCell}
             />
           </Section>

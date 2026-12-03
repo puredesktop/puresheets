@@ -86,6 +86,7 @@ export interface LocalOllamaProbeResult {
   available: boolean
   endpoint: string
   models: string[]
+  cloudModels?: string[]
   preferredModel?: string
   reason?: string
 }
@@ -186,6 +187,14 @@ export async function probeLocalOllama(
     const rawModels = Array.isArray((data as { models?: unknown[] })?.models)
       ? ((data as { models: OllamaTagRaw[] }).models ?? [])
       : []
+    const cloudModels = rawModels
+      .filter(
+        (m): m is OllamaTagRaw & { name: string } =>
+          typeof m?.name === 'string' &&
+          m.name.trim().length > 0 &&
+          isCloudOllamaModel(m.name, m),
+      )
+      .map(m => m.name.trim())
     const localModels = rawModels
       .filter(
         (m): m is OllamaTagRaw & { name: string } =>
@@ -200,6 +209,7 @@ export async function probeLocalOllama(
         available: false,
         endpoint: origin,
         models: [],
+        cloudModels,
         reason: 'Ollama is running, but no local on-device models are installed.',
       }
     }
@@ -208,6 +218,7 @@ export async function probeLocalOllama(
       available: true,
       endpoint: origin,
       models: localModels,
+      cloudModels,
       preferredModel: pickPreferredLocalModel(localModels),
     }
   } catch (error) {
@@ -262,16 +273,38 @@ export async function requestLocalOllamaFormula(
     )
   }
 
-  let model = options.model?.trim()
-  if (!model) {
-    const probe = await probeLocalOllama({
-      endpoint: origin,
-      fetchImpl,
-      timeoutMs: Math.min(timeoutMs, 2000),
+  // Always verify model metadata against the current endpoint's /api/tags before
+  // transmitting worksheet samples, so a cloud-backed model (remote_host/remote_model)
+  // on a switched endpoint can never receive local data.
+  const probe = await probeLocalOllama({
+    endpoint: origin,
+    fetchImpl,
+    timeoutMs: Math.min(timeoutMs, 2000),
+  })
+  const requested = options.model?.trim()
+  if (requested) {
+    const reqLower = requested.toLowerCase()
+    const reqLatest = reqLower.includes(':') ? reqLower : `${reqLower}:latest`
+    const matchesCloud = (probe.cloudModels ?? []).some(m => {
+      const lower = m.toLowerCase()
+      return lower === reqLower || lower === reqLatest
     })
-    if (!probe.available || !probe.preferredModel) return null
-    model = probe.preferredModel
+    if (matchesCloud) {
+      throw new LoopbackSecurityError(
+        origin,
+        `Model "${requested}" on ${origin} is cloud-backed (remote_host/remote_model); only local on-device models are permitted.`,
+      )
+    }
+    const matchedLocal = probe.models.find(m => {
+      const lower = m.toLowerCase()
+      return lower === reqLower || lower === reqLatest
+    })
+    if (!matchedLocal) {
+      return null
+    }
   }
+  const model = requested || probe.preferredModel
+  if (!probe.available || !model) return null
 
   if (typeof fetchImpl !== 'function') return null
 

@@ -8,8 +8,11 @@ import {
   cellKey,
   columnLabel,
   computedCellValue,
+  deleteRow,
   deriveCellKind,
   isCellLocked,
+  isFormulaError,
+  isRowDeletionBlockedByProtection,
   parseCellKey,
   upsertCell,
   type FormulaWorkbook,
@@ -54,10 +57,16 @@ export interface AppliedProposalSnapshot {
   proposalId: string
   sheetId: string
   appliedAt: string
-  mode: 'cells' | 'full-cells'
+  mode: 'cells' | 'full-sheet'
   /** Exact prior cell objects (undefined = cell did not exist before apply). */
   priorCells: Record<string, SheetCell | undefined>
   priorRowCount: number
+  /** Full structural sheet snapshot captured before row deletion. */
+  priorSheet?: WorkbookSheet
+  /** Expected post-apply cell values (`cells` mode) to prevent clobbering later user edits on Revert. */
+  expectedAfterCells?: Record<string, { value: string; kind: CellValueKind } | undefined>
+  /** Digest of the full sheet cells immediately after apply (`full-sheet` mode). */
+  postApplyDigest?: string
 }
 
 export interface SheetProposal {
@@ -69,12 +78,16 @@ export interface SheetProposal {
   source: 'deterministic' | 'ollama-local'
   model?: string
   sheetId: string
+  /** Sheet cells digest captured at preview time for stale-proposal detection. */
+  sourceDigest?: string
   diffs: ProposalCellDiff[]
   /** 1-based duplicate row numbers highlighted by deduplication analysis. */
   duplicateRowNumbers?: number[]
   duplicateGroups?: DuplicateRowGroup[]
-  /** Row indices (0-based) removed when applying a deduplicate-rows proposal. */
+  /** Row indices (0-based) removed when applying a deduplicate-rows proposal (exact duplicates only). */
   removedRowIndices?: number[]
+  /** True when the proposal only reports items for manual review (e.g. key collisions with distinct row values). */
+  reviewOnly?: boolean
   /** Generated formula string (for formula proposals). */
   formula?: string
   targetCell?: string
@@ -120,24 +133,60 @@ function cloneCell(cell: SheetCell | undefined): SheetCell | undefined {
   }
 }
 
-/** Inspect populated bounds and header schema of a sheet. */
+const MAX_ADVISOR_POPULATED_CELLS = 25_000
+const MAX_ADVISOR_COLUMNS = 100
+
+/** Fast deterministic digest of populated cells on a sheet for stale & revert conflict checks. */
+export function sheetCellsDigest(sheet: WorkbookSheet): string {
+  const keys = Object.keys(sheet.cells).sort()
+  let hash = 2166136261
+  const mix = (s: string) => {
+    for (let i = 0; i < s.length; i += 1) {
+      hash ^= s.charCodeAt(i)
+      hash = Math.imul(hash, 16777619)
+    }
+    hash ^= 0x1f
+    hash = Math.imul(hash, 16777619)
+  }
+  for (const k of keys) {
+    const c = sheet.cells[k]
+    if (!c) continue
+    mix(k)
+    mix(c.kind)
+    mix(c.value)
+    if (c.style) mix(JSON.stringify(c.style))
+  }
+  return `${keys.length}:${(hash >>> 0).toString(36)}`
+}
+
+/**
+ * Inspect populated bounds and header schema of a sheet in O(populated cells).
+ * Safe on sparse worksheets (never iterates empty cells in a wide bounding box).
+ */
 export function inspectSheetTable(
   sheet: WorkbookSheet,
   workbook?: FormulaWorkbook,
 ): SheetTableSchema {
+  const entries = Object.entries(sheet.cells)
+  const populatedByCol = new Map<number, Array<{ row: number; key: string }>>()
   let minRow = Infinity
   let maxRow = -1
   let minCol = Infinity
   let maxCol = -1
+  let count = 0
 
-  for (const [key, cell] of Object.entries(sheet.cells)) {
+  for (const [key, cell] of entries) {
     if (!cell || cell.value === '') continue
+    if (++count > MAX_ADVISOR_POPULATED_CELLS) break
     const pos = parseCellKey(key)
     if (!pos) continue
     minRow = Math.min(minRow, pos.row)
     maxRow = Math.max(maxRow, pos.row)
     minCol = Math.min(minCol, pos.column)
     maxCol = Math.max(maxCol, pos.column)
+    const list = populatedByCol.get(pos.column) ?? []
+    list.push({ row: pos.row, key })
+    populatedByCol.set(pos.column, list)
   }
 
   if (maxRow < 0 || maxCol < 0) {
@@ -154,17 +203,24 @@ export function inspectSheetTable(
   const headerRow = minRow
   const firstDataRow = maxRow > headerRow ? headerRow + 1 : headerRow
   const lastDataRow = Math.max(firstDataRow, maxRow)
-  const columns: SheetColumnSchema[] = []
 
-  for (let col = minCol; col <= maxCol; col += 1) {
+  const sortedCols = [...populatedByCol.keys()]
+    .sort((a, b) => a - b)
+    .slice(0, MAX_ADVISOR_COLUMNS)
+
+  const columns: SheetColumnSchema[] = []
+  for (const col of sortedCols) {
     const letter = columnLabel(col)
     const headerVal = (sheet.cells[cellKey(headerRow, col)]?.value ?? '').trim()
     const header = headerVal || `Column ${letter}`
     let numericCount = 0
     let nonBlank = 0
     const samples: string[] = []
-    for (let r = firstDataRow; r <= lastDataRow; r += 1) {
-      const val = computedCellValue(sheet, cellKey(r, col), workbook).trim()
+    const colCells = populatedByCol.get(col) ?? []
+    colCells.sort((a, b) => a.row - b.row)
+    for (const item of colCells) {
+      if (item.row < firstDataRow || item.row > lastDataRow) continue
+      const val = computedCellValue(sheet, item.key, workbook).trim()
       if (!val) continue
       nonBlank += 1
       if (samples.length < 5) samples.push(val)
@@ -185,8 +241,8 @@ export function inspectSheetTable(
     headerRow,
     firstDataRow,
     lastDataRow,
-    startColumn: minCol,
-    endColumn: maxCol,
+    startColumn: sortedCols[0] ?? minCol,
+    endColumn: sortedCols[sortedCols.length - 1] ?? maxCol,
     columns,
   }
 }
@@ -291,12 +347,14 @@ function pickDefaultTargetCell(
   return cellKey(schema.firstDataRow, col)
 }
 
+const GRID_NATIVE_FUNCTIONS_RE = /\b(?:SUMIFS|COUNTIFS|AVERAGEIFS|MEDIAN|INDEX|MATCH|XLOOKUP)\s*\(/i
+
 function previewFormulaValue(
   sheet: WorkbookSheet,
   targetCell: string,
   formula: string,
   workbook?: FormulaWorkbook,
-): string {
+): string | undefined {
   const previewSheet = upsertCell(sheet, targetCell, formula)
   const previewWorkbook: FormulaWorkbook | undefined = workbook
     ? {
@@ -306,7 +364,20 @@ function previewFormulaValue(
         ),
       }
     : undefined
-  return computedCellValue(previewSheet, targetCell, previewWorkbook)
+  const computed = computedCellValue(previewSheet, targetCell, previewWorkbook)
+  // The lightweight JS preview evaluator does not implement every Univer grid
+  // function (e.g. SUMIFS, COUNTIFS, AVERAGEIFS, MEDIAN, INDEX/MATCH); omit
+  // false #NAME? errors so the Advisor never misleads the user.
+  if (
+    computed.trim().toUpperCase() === '#NAME?' &&
+    GRID_NATIVE_FUNCTIONS_RE.test(formula)
+  ) {
+    return undefined
+  }
+  if (isFormulaError(computed) && GRID_NATIVE_FUNCTIONS_RE.test(formula)) {
+    return undefined
+  }
+  return computed
 }
 
 export interface FormulaBuilderOptions {
@@ -420,13 +491,21 @@ export function buildDeterministicFormulaProposal(
         diffs.push(makeSingleDiff(cell, f, pctStyle, `Row ${rowNum} share of ${valCol.header}`))
       }
       formula = diffs[0].after
+      explanation = `Divides each ${valCol.header} value by SUM(${rangeAbs}) and formats the output as a percentage.`
     } else {
-      const rowNum = schema.firstDataRow + 1
-      formula = `=${valCol.letter}${rowNum}/SUM(${rangeAbs})`
-      diffs = [makeSingleDiff(targetCell, formula, pctStyle, 'Percentage of total')]
+      const inDataRange =
+        targetPos.row >= schema.firstDataRow &&
+        targetPos.row <= schema.lastDataRow
+      const sourceRowNum = inDataRange
+        ? targetPos.row + 1
+        : schema.firstDataRow + 1
+      formula = `=${valCol.letter}${sourceRowNum}/SUM(${rangeAbs})`
+      diffs = [makeSingleDiff(targetCell, formula, pctStyle, `Row ${sourceRowNum} share of ${valCol.header}`)]
+      explanation = inDataRange
+        ? `Divides row ${sourceRowNum}'s ${valCol.header} (${valCol.letter}${sourceRowNum}) by SUM(${rangeAbs}) and formats the output as a percentage.`
+        : `Target ${targetCell} is outside rows ${schema.firstDataRow + 1}–${schema.lastDataRow + 1}; divides row ${sourceRowNum}'s ${valCol.header} (${valCol.letter}${sourceRowNum}) by SUM(${rangeAbs}).`
     }
     title = `Percentage of total ${valCol.header}`
-    explanation = `Divides each ${valCol.header} value by SUM(${rangeAbs}) and formats the output as a percentage.`
   }
   // 3. Lookup (VLOOKUP / INDEX-MATCH)
   else if (/\b(?:vlookup|xlookup|lookup|look\s+up|index\s*[-/]?\s*match|find)\b/i.test(lower)) {
@@ -617,6 +696,7 @@ export function buildDeterministicFormulaProposal(
     explanation,
     source: 'deterministic',
     sheetId: sheet.id,
+    sourceDigest: sheetCellsDigest(sheet),
     diffs,
     formula,
     targetCell: diffs[0]?.cell ?? targetCell,
@@ -697,6 +777,7 @@ export async function buildFormulaProposalWithLocalOllama(
     source: 'ollama-local',
     model: suggestion.model,
     sheetId: sheet.id,
+    sourceDigest: sheetCellsDigest(sheet),
     diffs: [
       {
         cell: targetCell,
@@ -1024,11 +1105,26 @@ export function analyzeDuplicateRows(
     return null
   }
 
-  const exactSeen = new Map<string, number>() // signature -> first 0-based row
+  // Collect only populated data rows in O(populated cells) so sparse sheets never freeze
+  const populatedRowSet = new Set<number>()
+  let cellScanCount = 0
+  for (const [k, c] of Object.entries(sheet.cells)) {
+    if (!c || c.value === '') continue
+    if (++cellScanCount > MAX_ADVISOR_POPULATED_CELLS) break
+    const pos = parseCellKey(k)
+    if (!pos) continue
+    if (pos.row >= schema.firstDataRow && pos.row <= schema.lastDataRow) {
+      populatedRowSet.add(pos.row)
+    }
+  }
+  const populatedRows = [...populatedRowSet].sort((a, b) => a - b)
+  if (populatedRows.length < 2) return null
+
+  const exactSeen = new Map<string, number>() // case & formula-preserving raw signature -> first 0-based row
   const exactGroups = new Map<number, { primaryRow: number; dupRows: number[]; summary: string }>()
   const exactDupRowIndices = new Set<number>()
 
-  // Identify key column (column 0 if header looks like an ID/SKU/Email/Code/Name)
+  // Identify key column (column 0 if header looks like an ID/SKU/Email/Code)
   const keyCol = schema.columns[0]
   const keyHeaderLooksLikeKey =
     /\b(?:id|sku|code|email|order|invoice|account|key|ref|number|no\.?)\b/i.test(
@@ -1038,23 +1134,30 @@ export function analyzeDuplicateRows(
   const keyGroups = new Map<number, { primaryRow: number; dupRows: number[]; summary: string }>()
   const keyDupRowIndices = new Set<number>()
 
-  const rowValuesByRow = new Map<number, string[]>()
+  for (const r of populatedRows) {
+    // Compare exact raw value & kind (preserving case and formula identity) for safe deduplication
+    const rawParts: string[] = []
+    const displayVals: string[] = []
+    let anyNonBlank = false
+    for (const col of schema.columns) {
+      const k = cellKey(r, col.columnIndex)
+      const cell = sheet.cells[k]
+      const rawVal = cell?.value ?? ''
+      const kind = cell?.kind ?? 'blank'
+      if (rawVal !== '') anyNonBlank = true
+      rawParts.push(`${kind}:${rawVal}`)
+      displayVals.push(rawVal.trim())
+    }
+    if (!anyNonBlank) continue
 
-  for (let r = schema.firstDataRow; r <= schema.lastDataRow; r += 1) {
-    const vals = schema.columns.map(col =>
-      computedCellValue(sheet, cellKey(r, col.columnIndex), workbook).trim(),
-    )
-    if (vals.every(v => v === '')) continue
-    rowValuesByRow.set(r, vals)
-
-    const exactSig = vals.map(v => v.toLowerCase()).join('\u0001')
+    const exactSig = rawParts.join('\u0001')
     const existingExact = exactSeen.get(exactSig)
     if (existingExact !== undefined) {
       exactDupRowIndices.add(r)
       const g = exactGroups.get(existingExact) ?? {
         primaryRow: existingExact,
         dupRows: [],
-        summary: vals.filter(Boolean).slice(0, 3).join(' · '),
+        summary: displayVals.filter(Boolean).slice(0, 3).join(' · '),
       }
       g.dupRows.push(r)
       exactGroups.set(existingExact, g)
@@ -1063,7 +1166,7 @@ export function analyzeDuplicateRows(
     }
 
     if (keyHeaderLooksLikeKey) {
-      const keyVal = vals[0].toLowerCase()
+      const keyVal = displayVals[0]
       if (keyVal) {
         const existingKey = keySeen.get(keyVal)
         if (existingKey !== undefined) {
@@ -1072,7 +1175,7 @@ export function analyzeDuplicateRows(
             const g = keyGroups.get(existingKey) ?? {
               primaryRow: existingKey,
               dupRows: [],
-              summary: `${keyCol.header}: ${vals[0]}`,
+              summary: `${keyCol.header}: ${keyVal}`,
             }
             g.dupRows.push(r)
             keyGroups.set(existingKey, g)
@@ -1101,12 +1204,10 @@ export function analyzeDuplicateRows(
 
   if (!duplicateGroups.length) return null
 
-  // Exact duplicates are removed by default; if there are only key duplicates, remove later key-duplicate rows
-  const removedRowIndices = (
-    exactDupRowIndices.size > 0
-      ? [...exactDupRowIndices]
-      : [...keyDupRowIndices]
-  ).sort((a, b) => a - b)
+  // Only EXACT duplicates are eligible for 1-click deletion; distinct rows sharing
+  // a guessed key column are surfaced as review-only collisions so data is never lost.
+  const removedRowIndices = [...exactDupRowIndices].sort((a, b) => a - b)
+  const reviewOnly = removedRowIndices.length === 0
 
   const duplicateRowNumbers = [
     ...new Set([
@@ -1117,7 +1218,6 @@ export function analyzeDuplicateRows(
 
   const diffs: ProposalCellDiff[] = []
   for (const r of removedRowIndices) {
-    const isExact = exactDupRowIndices.has(r)
     for (const col of schema.columns) {
       const key = cellKey(r, col.columnIndex)
       const existing = sheet.cells[key]
@@ -1131,9 +1231,27 @@ export function analyzeDuplicateRows(
         beforeKind: existing.kind,
         afterKind: 'blank',
         beforeStyle: existing.style,
-        reason: isExact
-          ? `Exact duplicate row ${r + 1}`
-          : `Duplicate ${keyCol.header} key on row ${r + 1}`,
+        reason: `Exact duplicate row ${r + 1}`,
+      })
+    }
+  }
+
+  // For review-only key collisions, list the colliding key cells so the user can jump to them
+  if (reviewOnly) {
+    for (const r of [...keyDupRowIndices].sort((a, b) => a - b)) {
+      const key = cellKey(r, keyCol.columnIndex)
+      const existing = sheet.cells[key]
+      if (!existing) continue
+      diffs.push({
+        cell: key,
+        row: r,
+        column: keyCol.columnIndex,
+        before: existing.value,
+        after: existing.value,
+        beforeKind: existing.kind,
+        afterKind: existing.kind,
+        beforeStyle: existing.style,
+        reason: `Shared ${keyCol.header} key on row ${r + 1} (review manually)`,
       })
     }
   }
@@ -1145,24 +1263,25 @@ export function analyzeDuplicateRows(
     summaryParts.push(`${exactCount} exact duplicate row${exactCount === 1 ? '' : 's'}`)
   }
   if (keyCount > 0) {
-    summaryParts.push(`${keyCount} duplicate ${keyCol.header} row${keyCount === 1 ? '' : 's'}`)
+    summaryParts.push(`${keyCount} ${keyCol.header} key collision${keyCount === 1 ? '' : 's'} (review only)`)
   }
 
   return {
     id: nextProposalId('clean-dedupe'),
     kind: 'deduplicate-rows',
-    title: 'Deduplicate rows',
+    title: reviewOnly ? `Review duplicate ${keyCol.header} keys` : 'Deduplicate rows',
     summary: `${summaryParts.join(' · ')} (Rows ${duplicateRowNumbers.join(', ')})`,
-    explanation:
-      exactCount > 0
-        ? `Removes ${exactCount} exact duplicate row${exactCount === 1 ? '' : 's'} (Rows ${[...exactDupRowIndices].map(r => r + 1).join(', ')}) and compacts remaining rows upward cleanly.`
-        : `Removes ${keyCount} duplicate-${keyCol.header} row${keyCount === 1 ? '' : 's'} (Rows ${[...keyDupRowIndices].map(r => r + 1).join(', ')}) keeping the first occurrence.`,
+    explanation: reviewOnly
+      ? `Found ${keyCount} row${keyCount === 1 ? '' : 's'} sharing a ${keyCol.header} value with distinct data in other columns. Review and merge manually; no rows will be auto-deleted.`
+      : `Removes ${exactCount} exact duplicate row${exactCount === 1 ? '' : 's'} (Rows ${[...exactDupRowIndices].map(r => r + 1).join(', ')}) using structural row deletion so formulas and metadata stay aligned.${keyCount > 0 ? ` ${keyCount} key collision(s) with distinct values are preserved for manual review.` : ''}`,
     source: 'deterministic',
     sheetId: sheet.id,
+    sourceDigest: sheetCellsDigest(sheet),
     diffs,
     duplicateRowNumbers,
     duplicateGroups,
     removedRowIndices,
+    reviewOnly,
   }
 }
 
@@ -1187,6 +1306,27 @@ export interface ApplyProposalResult {
   appliedProposal: SheetProposal
   appliedCount: number
   skippedLockedCells: string[]
+  staleReason?: string
+}
+
+function cloneSheetForSnapshot(sheet: WorkbookSheet): WorkbookSheet {
+  const cells: Record<string, SheetCell> = {}
+  for (const [k, v] of Object.entries(sheet.cells)) {
+    const cloned = cloneCell(v)
+    if (cloned) cells[k] = cloned
+  }
+  return {
+    ...sheet,
+    cells,
+    ...(sheet.comments ? { comments: { ...sheet.comments } } : {}),
+    ...(sheet.merges ? { merges: [...sheet.merges] } : {}),
+    ...(sheet.hiddenRows ? { hiddenRows: [...sheet.hiddenRows] } : {}),
+    ...(sheet.rowHeights ? { rowHeights: { ...sheet.rowHeights } } : {}),
+    ...(sheet.validations ? { validations: sheet.validations.map(v => ({ ...v })) } : {}),
+    ...(sheet.conditionalFormats
+      ? { conditionalFormats: sheet.conditionalFormats.map(c => ({ ...c, condition: { ...c.condition }, style: { ...c.style } })) }
+      : {}),
+  }
 }
 
 /**
@@ -1197,66 +1337,133 @@ export function applySheetProposal(
   sheet: WorkbookSheet,
   proposal: SheetProposal,
 ): ApplyProposalResult {
-  if (proposal.kind === 'deduplicate-rows' && proposal.removedRowIndices?.length) {
-    const removeSet = new Set(proposal.removedRowIndices)
-    const skippedLockedCells: string[] = []
-    for (const diff of proposal.diffs) {
-      if (isCellLocked(sheet, diff.cell)) {
-        skippedLockedCells.push(diff.cell)
-      }
+  if (proposal.sheetId && proposal.sheetId !== sheet.id) {
+    return {
+      sheet,
+      appliedProposal: proposal,
+      appliedCount: 0,
+      skippedLockedCells: [],
+      staleReason: 'Proposal belongs to a different sheet. Rebuild the preview on the active sheet.',
     }
-    if (skippedLockedCells.length > 0) {
+  }
+
+  if (proposal.reviewOnly) {
+    return {
+      sheet,
+      appliedProposal: proposal,
+      appliedCount: 0,
+      skippedLockedCells: [],
+    }
+  }
+
+  if (proposal.kind === 'deduplicate-rows' && proposal.removedRowIndices?.length) {
+    if (proposal.sourceDigest && proposal.sourceDigest !== sheetCellsDigest(sheet)) {
       return {
         sheet,
         appliedProposal: proposal,
         appliedCount: 0,
-        skippedLockedCells,
+        skippedLockedCells: [],
+        staleReason: 'Sheet cells changed since this duplicate preview was generated. Rescan before applying.',
       }
     }
 
-    // Snapshot full cell map so row shifts revert to exact prior state
+    const descendingRows = [...new Set(proposal.removedRowIndices)].sort(
+      (a, b) => b - a,
+    )
+    const minRemovedRow = descendingRows[descendingRows.length - 1]
+    const skippedLockedCells = new Set<string>()
+
+    // Preflight protection checks across EVERY removed row AND every cell shifted by deletion
+    for (const r of descendingRows) {
+      if (isRowDeletionBlockedByProtection(sheet, r)) {
+        skippedLockedCells.add(`Row ${r + 1}`)
+      }
+    }
+    const removeSet = new Set(descendingRows)
+    for (const key of Object.keys(sheet.cells)) {
+      const pos = parseCellKey(key)
+      if (!pos || pos.row < minRemovedRow) continue
+      if (isCellLocked(sheet, key)) {
+        skippedLockedCells.add(key)
+      }
+      if (!removeSet.has(pos.row)) {
+        let shift = 0
+        for (const r of descendingRows) {
+          if (r < pos.row) shift += 1
+        }
+        if (shift > 0) {
+          const destKey = cellKey(pos.row - shift, pos.column)
+          if (isCellLocked(sheet, destKey)) {
+            skippedLockedCells.add(destKey)
+          }
+        }
+      }
+    }
+
+    if (skippedLockedCells.size > 0) {
+      return {
+        sheet,
+        appliedProposal: proposal,
+        appliedCount: 0,
+        skippedLockedCells: [...skippedLockedCells],
+      }
+    }
+
+    const priorSheet = cloneSheetForSnapshot(sheet)
     const priorCells: Record<string, SheetCell | undefined> = {}
-    for (const [k, v] of Object.entries(sheet.cells)) {
-      priorCells[k] = cloneCell(v)
+    for (const [k, v] of Object.entries(priorSheet.cells)) {
+      priorCells[k] = v
     }
 
-    const nextCells: Record<string, SheetCell> = {}
-    for (const [k, v] of Object.entries(sheet.cells)) {
-      const pos = parseCellKey(k)
-      if (!pos) continue
-      if (removeSet.has(pos.row)) continue
-      let shift = 0
-      for (const removed of removeSet) {
-        if (removed < pos.row) shift += 1
-      }
-      const nextKey = shift > 0 ? cellKey(pos.row - shift, pos.column) : k
-      nextCells[nextKey] = cloneCell(v)!
+    // Use the workbook's structural deleteRow (bottom-to-top) so formulas, notes,
+    // merges, validations, and conditional formats shift consistently.
+    let nextSheet = sheet
+    for (const r of descendingRows) {
+      nextSheet = deleteRow(nextSheet, r)
     }
 
     const appliedSnapshot: AppliedProposalSnapshot = {
       proposalId: proposal.id,
       sheetId: sheet.id,
       appliedAt: new Date().toISOString(),
-      mode: 'full-cells',
+      mode: 'full-sheet',
       priorCells,
       priorRowCount: sheet.rowCount,
+      priorSheet,
+      postApplyDigest: sheetCellsDigest(nextSheet),
     }
 
     return {
-      sheet: {
-        ...sheet,
-        cells: nextCells,
-      },
+      sheet: nextSheet,
       appliedProposal: {
         ...proposal,
         appliedSnapshot,
       },
-      appliedCount: removeSet.size,
+      appliedCount: descendingRows.length,
       skippedLockedCells: [],
     }
   }
 
+  // Verify preview is not stale: every destination cell must still hold its previewed `before` value
+  for (const diff of proposal.diffs) {
+    const key = diff.cell.toUpperCase()
+    const currentValue = sheet.cells[key]?.value ?? ''
+    if (currentValue !== diff.before) {
+      return {
+        sheet,
+        appliedProposal: proposal,
+        appliedCount: 0,
+        skippedLockedCells: [],
+        staleReason: `Cell ${key} changed since this preview was generated (expected "${diff.before || '(empty)'}", found "${currentValue || '(empty)'}"). Rebuild or rescan before applying.`,
+      }
+    }
+  }
+
   const priorCells: Record<string, SheetCell | undefined> = {}
+  const expectedAfterCells: Record<
+    string,
+    { value: string; kind: CellValueKind } | undefined
+  > = {}
   const skippedLockedCells: string[] = []
   const nextCells: Record<string, SheetCell> = { ...sheet.cells }
   let appliedCount = 0
@@ -1282,6 +1489,7 @@ export function applySheetProposal(
 
     if (nextValue === '' && !mergedStyle) {
       delete nextCells[key]
+      expectedAfterCells[key] = undefined
     } else {
       nextCells[key] = {
         ...(existing ?? {}),
@@ -1289,6 +1497,7 @@ export function applySheetProposal(
         kind: nextKind,
         ...(mergedStyle ? { style: mergedStyle } : {}),
       }
+      expectedAfterCells[key] = { value: nextValue, kind: nextKind }
     }
     maxRow = Math.max(maxRow, diff.row + 1)
     maxCol = Math.max(maxCol, diff.column + 1)
@@ -1311,6 +1520,7 @@ export function applySheetProposal(
     mode: 'cells',
     priorCells,
     priorRowCount: sheet.rowCount,
+    expectedAfterCells,
   }
 
   return {
@@ -1332,11 +1542,13 @@ export function applySheetProposal(
 export interface RevertProposalResult {
   sheet: WorkbookSheet
   revertedCount: number
+  conflictReason?: string
 }
 
 /**
  * 1-click Undo / Revert: restores the exact prior cell values, kinds, and styles
- * recorded when the proposal was applied.
+ * recorded when the proposal was applied, while refusing to clobber later user
+ * edits or newly protected cells.
  */
 export function revertSheetProposal(
   sheet: WorkbookSheet,
@@ -1345,18 +1557,71 @@ export function revertSheetProposal(
   const snap = proposal.appliedSnapshot
   if (!snap) return { sheet, revertedCount: 0 }
 
-  if (snap.mode === 'full-cells') {
-    const restored: Record<string, SheetCell> = {}
-    for (const [k, v] of Object.entries(snap.priorCells)) {
-      if (v) restored[k] = cloneCell(v)!
+  if (snap.mode === 'full-sheet') {
+    if (snap.postApplyDigest && sheetCellsDigest(sheet) !== snap.postApplyDigest) {
+      return {
+        sheet,
+        revertedCount: 0,
+        conflictReason:
+          'Sheet cells were edited after deduplication was applied. Use Undo (⌘Z) or revert later edits first to avoid discarding newer work.',
+      }
     }
-    return {
-      sheet: {
-        ...sheet,
-        rowCount: snap.priorRowCount,
-        cells: restored,
-      },
-      revertedCount: proposal.removedRowIndices?.length ?? Object.keys(restored).length,
+    // Also verify no cell that would be restored is currently locked
+    for (const k of Object.keys(snap.priorCells)) {
+      if (isCellLocked(sheet, k)) {
+        return {
+          sheet,
+          revertedCount: 0,
+          conflictReason: `Cannot revert deduplication because cell ${k} is now protected.`,
+        }
+      }
+    }
+    if (snap.priorSheet) {
+      const restoredSheet = cloneSheetForSnapshot(snap.priorSheet)
+      return {
+        sheet: {
+          ...sheet,
+          rowCount: restoredSheet.rowCount,
+          cells: restoredSheet.cells,
+          comments: restoredSheet.comments,
+          merges: restoredSheet.merges,
+          hiddenRows: restoredSheet.hiddenRows,
+          rowHeights: restoredSheet.rowHeights,
+          validations: restoredSheet.validations,
+          conditionalFormats: restoredSheet.conditionalFormats,
+        },
+        revertedCount:
+          proposal.removedRowIndices?.length ??
+          Object.keys(restoredSheet.cells).length,
+      }
+    }
+  }
+
+  // Per-cell conflict & protection check: do not overwrite cells edited or locked after Apply
+  for (const k of Object.keys(snap.priorCells)) {
+    if (isCellLocked(sheet, k)) {
+      return {
+        sheet,
+        revertedCount: 0,
+        conflictReason: `Cannot revert because cell ${k} is now protected.`,
+      }
+    }
+    if (snap.expectedAfterCells && k in snap.expectedAfterCells) {
+      const expected = snap.expectedAfterCells[k]
+      const current = sheet.cells[k]
+      const matches =
+        expected === undefined
+          ? current === undefined || current.value === ''
+          : current !== undefined &&
+            current.value === expected.value &&
+            current.kind === expected.kind
+      if (!matches) {
+        return {
+          sheet,
+          revertedCount: 0,
+          conflictReason: `Cell ${k} was edited after "${proposal.title}" was applied. Revert blocked to preserve your newer edit.`,
+        }
+      }
     }
   }
 

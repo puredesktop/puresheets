@@ -333,4 +333,65 @@ describe('Live Reactive Pivot Engine (Phase 12)', () => {
     expect(detached.protection).toBeUndefined()
     expect(detached.cells.B2?.value).toBe('300')
   })
+
+  it('skips in-place Analyze pivots during live refresh, hides drill-down when stale, and preserves empty slicerColumns', () => {
+    const { doc, source } = buildSalesDoc()
+
+    // Explicitly empty slicerColumns array survives normalization
+    const emptySlicersNorm = normalizePivotDefinition({
+      id: 'piv-empty-slicers',
+      sourceSheetId: source.id,
+      sourceRange: 'A1:D7',
+      rows: [{ columnIndex: 0, label: 'Region' }],
+      columns: [],
+      values: [{ columnIndex: 3, label: 'Revenue', aggregate: 'sum' }],
+      slicerColumns: [],
+      refreshedAt: new Date().toISOString(),
+    })
+    expect(emptySlicersNorm?.slicerColumns).toEqual([])
+    expect(resolvePivotSlicerColumns(source, emptySlicersNorm!)).toEqual([])
+
+    // In-place Analyze pivot (has `output` set) is NOT overwritten by live refresh
+    const inPlaceDef: PivotDefinition = {
+      id: 'piv-inplace',
+      sourceSheetId: source.id,
+      sourceRange: 'A1:D7',
+      rows: [{ columnIndex: 0, label: 'Region' }],
+      columns: [],
+      values: [{ columnIndex: 3, label: 'Revenue', aggregate: 'sum' }],
+      output: 'F1',
+      outputRows: 4,
+      outputColumns: 2,
+      autoRefresh: true,
+      refreshedAt: new Date().toISOString(),
+      sourceSignature: 'stale-sig',
+    }
+    const inPlaceSheet: WorkbookSheet = {
+      ...upsertCell(createBlankWorkbook('InPlace').workbook.sheets[0], 'A1', 'Keep Me'),
+      id: 's-inplace',
+      pivot: inPlaceDef,
+    }
+    const editedSource = upsertCell(source, 'D2', '999')
+    const synced = recomputeDocumentPivots(
+      { ...doc, workbook: { ...doc.workbook, sheets: [editedSource, inPlaceSheet] } },
+      source.id,
+    )
+    expect(synced.updatedSheetIds).toEqual([])
+    expect(synced.document.workbook.sheets[1].cells.A1?.value).toBe('Keep Me')
+
+    // Stale paused dedicated pivot hides drill-down until refreshed
+    const pausedDef: PivotDefinition = {
+      id: 'piv-stale-dd',
+      sourceSheetId: source.id,
+      sourceRange: 'A1:D7',
+      rows: [{ columnIndex: 0, label: 'Region' }],
+      columns: [],
+      values: [{ columnIndex: 3, label: 'Revenue', aggregate: 'sum' }],
+      autoRefresh: false,
+      refreshedAt: new Date().toISOString(),
+    }
+    const pausedPivot = computePivotSheet(source, pausedDef, { id: 'p-dd', name: 'Pivot' })
+    expect(resolvePivotCellDrillDown(source, pausedPivot, 'B2')).not.toBeNull()
+    expect(resolvePivotCellDrillDown(editedSource, pausedPivot, 'B2')).toBeNull()
+  })
 })

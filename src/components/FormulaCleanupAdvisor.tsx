@@ -36,8 +36,12 @@ export interface FormulaCleanupAdvisorProps {
   onApplyProposal: (proposal: SheetProposal) => {
     appliedCount: number
     skippedLockedCells: string[]
+    staleReason?: string
   }
-  onRevertProposal: (proposal: SheetProposal) => void
+  onRevertProposal: (proposal: SheetProposal) => {
+    revertedCount: number
+    conflictReason?: string
+  }
   onJumpToCell: (sheetId: string, rangeOrCell: string) => void
 }
 
@@ -74,6 +78,7 @@ export function FormulaCleanupAdvisor({
   )
   const [formulaError, setFormulaError] = useState<string | null>(null)
   const [lockedNotice, setLockedNotice] = useState<string[] | null>(null)
+  const [conflictNotice, setConflictNotice] = useState<string | null>(null)
 
   // Cleanup scan state
   const [scanTick, setScanTick] = useState(0)
@@ -174,12 +179,26 @@ export function FormulaCleanupAdvisor({
 
   function handleApply(proposal: SheetProposal): void {
     setLockedNotice(null)
+    setConflictNotice(null)
     const result = onApplyProposal(proposal)
+    if (result.staleReason) {
+      setConflictNotice(result.staleReason)
+      setScanTick(t => t + 1)
+      return
+    }
     if (result.skippedLockedCells.length > 0) {
       setLockedNotice(result.skippedLockedCells)
     }
     if (result.appliedCount > 0 && formulaProposal?.id === proposal.id) {
       setFormulaProposal(null)
+    }
+  }
+
+  function handleRevert(proposal: SheetProposal): void {
+    setConflictNotice(null)
+    const result = onRevertProposal(proposal)
+    if (result.conflictReason) {
+      setConflictNotice(result.conflictReason)
     }
   }
 
@@ -203,6 +222,7 @@ export function FormulaCleanupAdvisor({
             onChange={e => {
               setEndpoint(e.currentTarget.value)
               setEndpointError(null)
+              setOllamaStatus(null)
             }}
             aria-label="Local Ollama endpoint"
             placeholder="http://127.0.0.1:11434"
@@ -384,6 +404,26 @@ export function FormulaCleanupAdvisor({
           </QuietBtn>
         </BlockHead>
 
+        {conflictNotice && (
+          <WarnBox role="alert" data-testid="advisor-conflict-notice">
+            <PlatformIcon icon={AlertTriangle} size={12} />
+            <NoticeBody>
+              <span>{conflictNotice}</span>
+              <NoticeActions>
+                <QuietBtn
+                  type="button"
+                  onClick={() => {
+                    setConflictNotice(null)
+                    setScanTick(t => t + 1)
+                  }}
+                >
+                  Dismiss
+                </QuietBtn>
+              </NoticeActions>
+            </NoticeBody>
+          </WarnBox>
+        )}
+
         {lockedNotice && lockedNotice.length > 0 && (
           <WarnBox role="alert">
             <PlatformIcon icon={Lock} size={12} />
@@ -456,16 +496,23 @@ export function FormulaCleanupAdvisor({
                         : `Show all ${prop.diffs.length} cell diffs`}
                     </ToggleDiffBtn>
                   )}
-                  <ProposalActions>
-                    <PrimaryBtn
-                      type="button"
-                      onClick={() => handleApply(prop)}
-                      data-testid={`advisor-apply-${prop.kind}`}
-                    >
-                      <PlatformIcon icon={Check} size={12} />
-                      Apply cleanup
-                    </PrimaryBtn>
-                  </ProposalActions>
+                  {prop.reviewOnly ? (
+                    <HintText>
+                      Distinct rows share a key value — click a cell above to
+                      inspect and resolve manually. No rows are auto-deleted.
+                    </HintText>
+                  ) : (
+                    <ProposalActions>
+                      <PrimaryBtn
+                        type="button"
+                        onClick={() => handleApply(prop)}
+                        data-testid={`advisor-apply-${prop.kind}`}
+                      >
+                        <PlatformIcon icon={Check} size={12} />
+                        Apply cleanup
+                      </PrimaryBtn>
+                    </ProposalActions>
+                  )}
                 </ProposalCard>
               )
             })}
@@ -493,7 +540,7 @@ export function FormulaCleanupAdvisor({
                 </AppliedInfo>
                 <RevertBtn
                   type="button"
-                  onClick={() => onRevertProposal(applied)}
+                  onClick={() => handleRevert(applied)}
                   data-testid={`advisor-revert-${applied.kind}`}
                 >
                   <PlatformIcon icon={RotateCcw} size={11} />

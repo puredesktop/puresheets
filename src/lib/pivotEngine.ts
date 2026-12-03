@@ -131,13 +131,29 @@ function parseBounds(rangeToken: string): ParsedBounds | null {
   }
 }
 
+const MAX_PIVOT_SOURCE_ROWS = 25_000
+
+/**
+ * True when a pivot owns its entire destination sheet (created via Insert Pivot
+ * Sheet), vs. an Analyze / imported Excel pivot placed inside a bounded range
+ * on a regular worksheet (`output` / `outputRows` / `outputColumns` present).
+ */
+export function isDedicatedPivotSheet(def: PivotDefinition | undefined): boolean {
+  if (!def) return false
+  return (
+    def.output === undefined &&
+    def.outputRows === undefined &&
+    def.outputColumns === undefined
+  )
+}
+
 function extractAllSourceRecords(
   source: WorkbookSheet,
   bounds: ParsedBounds,
   workbook?: FormulaWorkbook,
 ): SourceRecord[] {
   const all: SourceRecord[] = []
-  const maxRows = Math.min(bounds.endRow, bounds.startRow + 25_000)
+  const maxRows = Math.min(bounds.endRow, bounds.startRow + MAX_PIVOT_SOURCE_ROWS)
   for (let row = bounds.startRow + 1; row <= maxRows; row += 1) {
     const rec = new Map<number, string>()
     let anyNonBlank = false
@@ -208,11 +224,9 @@ export function computePivotSourceSignature(
   const bounds = parseBounds(sourceRange)
   if (!bounds) return ''
   let hash = 2166136261
-  const maxCells = 50_000
-  let count = 0
-  for (let row = bounds.startRow; row <= bounds.endRow; row += 1) {
+  const maxRow = Math.min(bounds.endRow, bounds.startRow + MAX_PIVOT_SOURCE_ROWS)
+  for (let row = bounds.startRow; row <= maxRow; row += 1) {
     for (let col = bounds.startColumn; col <= bounds.endColumn; col += 1) {
-      if (++count > maxCells) break
       const val = computedCellValue(source, cellKey(row, col), workbook)
       for (let i = 0; i < val.length; i += 1) {
         hash ^= val.charCodeAt(i)
@@ -810,7 +824,10 @@ export function resolvePivotCellDrillDown(
   workbook?: FormulaWorkbook,
 ): PivotDrillDownResult | null {
   const def = pivotSheet.pivot
-  if (!def) return null
+  if (!def || !isDedicatedPivotSheet(def)) return null
+  // Do not show drill-down rows when the pivot is stale (e.g. Live Sync paused
+  // and source edited), because current source rows would not match the displayed total.
+  if (isPivotStale(pivotSheet, source, workbook)) return null
   const pos = parseCellKey(pivotCellKey)
   if (!pos) return null
 
@@ -924,10 +941,12 @@ export function recomputeReactivePivotsInSheets(
 
   const nextSheets = sheets.map(sheet => {
     const pivot = sheet.pivot
-    if (!pivot || pivot.autoRefresh === false) return sheet
+    if (!pivot || pivot.autoRefresh === false || !isDedicatedPivotSheet(pivot)) {
+      return sheet
+    }
     if (changedSheetId && pivot.sourceSheetId !== changedSheetId) return sheet
     const source = byId.get(pivot.sourceSheetId)
-    if (!source) return sheet
+    if (!source || source.id === sheet.id) return sheet
     if (!isPivotStale(sheet, source, workbook)) return sheet
 
     const recomputed = computePivotSheet(

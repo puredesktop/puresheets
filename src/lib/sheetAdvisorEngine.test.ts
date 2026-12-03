@@ -187,16 +187,25 @@ describe('Natural-Language Formula Builder (Offline + Local Ollama)', () => {
       }),
     ).rejects.toThrow(LoopbackSecurityError)
 
-    // Mock loopback Ollama response
-    const mockFetch = vi.fn().mockResolvedValue({
-      status: 200,
-      ok: true,
-      json: async () => ({
-        response: JSON.stringify({
-          formula: '=SUMIF(A2:A5, "Engineering", C2:C5)',
-          explanation: 'Sums Engineering revenue across C2:C5.',
+    // Mock loopback Ollama response (verifies /api/tags first, then /api/generate)
+    const mockFetch = vi.fn().mockImplementation(async (url: string) => {
+      if (url.endsWith('/api/tags')) {
+        return {
+          status: 200,
+          ok: true,
+          json: async () => ({ models: [{ name: 'gemma4:latest' }] }),
+        }
+      }
+      return {
+        status: 200,
+        ok: true,
+        json: async () => ({
+          response: JSON.stringify({
+            formula: '=SUMIF(A2:A5, "Engineering", C2:C5)',
+            explanation: 'Sums Engineering revenue across C2:C5.',
+          }),
         }),
-      }),
+      }
     }) as unknown as typeof fetch
 
     const ollamaProp = await buildFormulaProposalWithLocalOllama(
@@ -212,6 +221,22 @@ describe('Natural-Language Formula Builder (Offline + Local Ollama)', () => {
     expect(ollamaProp.model).toBe('gemma4')
     expect(ollamaProp.formula).toBe('=SUMIF(A2:A5, "Engineering", C2:C5)')
     expect(ollamaProp.previewResult).toBe('2500')
+
+    // Cloud-backed model metadata on the current endpoint throws LoopbackSecurityError
+    const cloudMetaFetch = vi.fn().mockResolvedValue({
+      status: 200,
+      ok: true,
+      json: async () => ({
+        models: [{ name: 'gemma4:latest', remote_host: 'https://ollama.com' }],
+      }),
+    }) as unknown as typeof fetch
+    await expect(
+      buildFormulaProposalWithLocalOllama(teamSheet, 'sum Revenue', {
+        targetCell: 'F2',
+        useOllama: true,
+        ollama: { endpoint: 'http://localhost:11434', model: 'gemma4', fetchImpl: cloudMetaFetch },
+      }),
+    ).rejects.toThrow(LoopbackSecurityError)
 
     // Offline fallback returns deterministic result
     const failFetch = vi.fn().mockRejectedValue(new Error('offline')) as unknown as typeof fetch
@@ -395,5 +420,89 @@ describe('Sheet Cleanup Advisor (4 deterministic analyzers) + Reversible Apply/R
 
     const { sheet: reverted } = revertSheetProposal(res.sheet, res.appliedProposal)
     expect(reverted.cells).toEqual(sheet.cells)
+  })
+
+  it('guards against sparse-sheet blowups, case/formula false duplicates, key-only deletion, shifted-row locks, stale apply, and post-apply revert conflicts', () => {
+    // 1. Sparse worksheet (A1:B3 + distant note in XFD10000) scans instantaneously
+    let sparse = sheetFromMatrix([
+      ['Name', 'Amount'],
+      ['  Alpha  ', '$100.00'],
+      ['Beta', '200'],
+    ])
+    sparse = upsertCell(sparse, 'XFD10000', 'stray note')
+    const sparseProposals = analyzeSheetCleanup(sparse)
+    expect(sparseProposals.some(p => p.kind === 'trim-whitespace')).toBe(true)
+
+    // 2. Key-only collisions (distinct line items sharing Order ID) are reviewOnly and NEVER auto-deleted
+    const keyOnly = sheetFromMatrix([
+      ['Order ID', 'Item', 'Qty'],
+      ['ORD-1', 'Widget', '2'],
+      ['ORD-1', 'Gadget', '5'],
+    ])
+    const keyProp = analyzeDuplicateRows(keyOnly)
+    expect(keyProp).not.toBeNull()
+    expect(keyProp!.reviewOnly).toBe(true)
+    expect(keyProp!.removedRowIndices).toEqual([])
+    expect(applySheetProposal(keyOnly, keyProp!).appliedCount).toBe(0)
+
+    // 3. Case-sensitive IDs and formulas with equal computed results are NOT treated as exact duplicates
+    const caseAndFormula = sheetFromMatrix([
+      ['Code', 'Val'],
+      ['abc', '100'],
+      ['ABC', '100'],
+      ['abc', '=50+50'],
+    ])
+    const cfRes = analyzeDuplicateRows(caseAndFormula)
+    expect(cfRes?.removedRowIndices ?? []).toEqual([])
+    expect(cfRes?.reviewOnly).toBe(true)
+    expect(cfRes?.duplicateRowNumbers).toEqual([4]) // Row 3 ('ABC') is distinct; Row 4 is review-only key collision
+
+    // 4. Structural dedupe shifts formula references on surviving rows AND respects locks on shifted rows
+    const withFormula = sheetFromMatrix([
+      ['Item', 'Qty', 'Price', 'Total'],
+      ['Pen', '2', '5', '=B2*C2'],
+      ['Pen', '2', '5', '=B2*C2'], // exact dup row 3
+      ['Book', '3', '10', '=B4*C4'], // row 4 shifts to row 3 -> formula becomes =B3*C3
+    ])
+    const dupProp = analyzeDuplicateRows(withFormula)!
+    expect(dupProp.removedRowIndices).toEqual([2])
+    // Locking row 4 (shifted row) blocks deduplication cleanly
+    const lockedBelow = lockRange(withFormula, 'A4:A4')
+    const blocked = applySheetProposal(lockedBelow, dupProp)
+    expect(blocked.appliedCount).toBe(0)
+    expect(blocked.skippedLockedCells.length).toBeGreaterThan(0)
+
+    // Applying unlocked structural dedupe shifts row 4 formula to =B3*C3
+    const { sheet: deduped, appliedProposal: appliedDup } = applySheetProposal(
+      withFormula,
+      dupProp,
+    )
+    expect(deduped.cells.A3?.value).toBe('Book')
+    expect(deduped.cells.D3?.value).toBe('=B3*C3')
+
+    // Editing after apply blocks full-sheet Revert so later user edits are preserved
+    const editedAfter = upsertCell(deduped, 'A3', 'Notebook')
+    const blockedRevert = revertSheetProposal(editedAfter, appliedDup)
+    expect(blockedRevert.revertedCount).toBe(0)
+    expect(blockedRevert.conflictReason).toBeTruthy()
+    expect(blockedRevert.sheet.cells.A3?.value).toBe('Notebook')
+
+    // Unmodified post-apply state reverts cleanly back to exact original sheet
+    const cleanRevert = revertSheetProposal(deduped, appliedDup)
+    expect(cleanRevert.revertedCount).toBe(1)
+    expect(cleanRevert.sheet.cells).toEqual(withFormula.cells)
+
+    // 5. Stale preview detection & single-cell target-row percentage formula
+    const pctTargetRow = buildDeterministicFormulaProposal(
+      withFormula,
+      'percentage of total Price',
+      { targetCell: 'E4' },
+    )
+    expect(pctTargetRow.formula).toBe('=C4/SUM($C$2:$C$4)')
+
+    const mutatedBeforeApply = upsertCell(withFormula, 'E4', 'Manual Value')
+    const staleRes = applySheetProposal(mutatedBeforeApply, pctTargetRow)
+    expect(staleRes.appliedCount).toBe(0)
+    expect(staleRes.staleReason).toContain('E4')
   })
 })

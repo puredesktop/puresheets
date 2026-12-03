@@ -161,6 +161,7 @@ import {
   computePivotSlicerGroups,
   detachPivotSheet,
   inferPivotFields,
+  isDedicatedPivotSheet,
   isPivotStale,
   recomputeDocumentPivots,
   recomputeReactivePivotsInSheets,
@@ -389,7 +390,13 @@ export function PureSheetsShell({
           throw Error(
             'The workbook changed while the tool was running. Read its current context again.',
           )
-        if (commitDocument(updater)) {
+        if (
+          commitDocument(current => {
+            const updated = updater(current)
+            if (updated === current) return current
+            return syncReactivePivots(updated)
+          })
+        ) {
           refreshUniverSurface()
         }
       },
@@ -818,7 +825,17 @@ export function PureSheetsShell({
     for (const id of updatedSheetIds) {
       staleUniverPivotSheetIdsRef.current.add(id)
     }
-    return withFreshUniverSnapshot(synced)
+    // Recompute charts AFTER pivot cells update so charts built over live pivots stay current.
+    const chartRefreshedSheets = synced.workbook.sheets.map(s =>
+      s.charts?.length ? recomputeSheetCharts(s, synced.workbook) : s,
+    )
+    return withFreshUniverSnapshot({
+      ...synced,
+      workbook: {
+        ...synced.workbook,
+        sheets: chartRefreshedSheets,
+      },
+    })
   }
 
   function updateActiveSheet(nextSheet: WorkbookSheet, message?: string): void {
@@ -3221,7 +3238,33 @@ export function PureSheetsShell({
       // single action folds into one undo step rather than several (#271).
       const record = opts?.record ?? true
       setDocument(current => {
-        const next = documentFromEditorSnapshot(snapshot, current)
+        let next = documentFromEditorSnapshot(snapshot, current)
+        // Preserve model-owned refreshed pivot sheets until Univer has loaded
+        // the updated cells (prevents a stale Univer export on save or unrelated
+        // edits from overwriting freshly recomputed pivot totals).
+        if (staleUniverPivotSheetIdsRef.current.size > 0) {
+          const currentById = new Map(current.workbook.sheets.map(s => [s.id, s]))
+          next = {
+            ...next,
+            workbook: {
+              ...next.workbook,
+              sheets: next.workbook.sheets.map(s => {
+                if (!staleUniverPivotSheetIdsRef.current.has(s.id)) return s
+                const modelSheet = currentById.get(s.id)
+                if (!modelSheet || !isDedicatedPivotSheet(modelSheet.pivot)) return s
+                return {
+                  ...s,
+                  cells: modelSheet.cells,
+                  rowCount: modelSheet.rowCount,
+                  columnCount: modelSheet.columnCount,
+                  frozenRows: modelSheet.frozenRows,
+                  protection: modelSheet.protection,
+                  pivot: modelSheet.pivot,
+                }
+              }),
+            },
+          }
+        }
         // Univer fires this export for selection, copy, scroll and navigation
         // too — none of which change cell content or formatting. Content and
         // formatting live entirely in workbook.sheets (cursor/selection is
@@ -3250,33 +3293,38 @@ export function PureSheetsShell({
           setRedoStack([])
         }
         setSaveState('dirty')
-        const refreshedSheets = next.workbook.sheets.map(s =>
-          s.charts?.length ? recomputeSheetCharts(s, next.workbook) : s,
-        )
-        const anyChartUpdated = refreshedSheets.some(
-          (s, idx) => s !== next.workbook.sheets[idx],
-        )
-        const afterCharts = anyChartUpdated
-          ? { ...next, workbook: { ...next.workbook, sheets: refreshedSheets } }
-          : next
+        // Recompute reactive pivots FIRST, then refresh charts so charts built
+        // over live pivots reflect the updated pivot totals immediately.
         const { sheets: pivotSyncedSheets, updatedSheetIds } =
           recomputeReactivePivotsInSheets(
-            afterCharts.workbook.sheets,
-            afterCharts.workbook,
+            next.workbook.sheets,
+            next.workbook,
           )
-        if (!updatedSheetIds.length) {
-          return afterCharts
-        }
         for (const id of updatedSheetIds) {
           staleUniverPivotSheetIdsRef.current.add(id)
         }
-        return withFreshUniverSnapshot({
-          ...afterCharts,
-          workbook: {
-            ...afterCharts.workbook,
-            sheets: pivotSyncedSheets,
-          },
-        })
+        const pivotWorkbook = updatedSheetIds.length
+          ? { ...next.workbook, sheets: pivotSyncedSheets }
+          : next.workbook
+        const refreshedSheets = pivotWorkbook.sheets.map(s =>
+          s.charts?.length ? recomputeSheetCharts(s, pivotWorkbook) : s,
+        )
+        const anyChartUpdated = refreshedSheets.some(
+          (s, idx) => s !== pivotWorkbook.sheets[idx],
+        )
+        const finalDoc =
+          updatedSheetIds.length || anyChartUpdated
+            ? {
+                ...next,
+                workbook: {
+                  ...pivotWorkbook,
+                  sheets: refreshedSheets,
+                },
+              }
+            : next
+        return updatedSheetIds.length || staleUniverPivotSheetIdsRef.current.size > 0
+          ? withFreshUniverSnapshot(finalDoc)
+          : finalDoc
       })
     },
     [],
@@ -3743,6 +3791,12 @@ export function PureSheetsShell({
   }
 
   function updatePivotDefinition(def: PivotDefinition): void {
+    if (!isDedicatedPivotSheet(def)) {
+      setStatusMessage(
+        'In-place pivots are updated from Analyze → Pivot table to preserve surrounding sheet cells.',
+      )
+      return
+    }
     const source = document.workbook.sheets.find(s => s.id === def.sourceSheetId)
     if (!source) {
       setStatusMessage('Pivot source sheet no longer exists')
@@ -3811,20 +3865,27 @@ export function PureSheetsShell({
   function applyAdvisorProposal(proposal: SheetProposal): {
     appliedCount: number
     skippedLockedCells: string[]
+    staleReason?: string
   } {
     let appliedCount = 0
     let skippedLockedCells: string[] = []
+    let staleReason: string | undefined
     let appliedRecord: SheetProposal | null = null
+    let targetSheetName = ''
 
     commitDocument(current => {
-      const target =
-        current.workbook.sheets.find(s => s.id === proposal.sheetId) ??
-        current.workbook.sheets.find(s => s.id === current.workbook.activeSheetId)
-      if (!target) return current
+      const target = current.workbook.sheets.find(s => s.id === proposal.sheetId)
+      if (!target) {
+        staleReason =
+          'The target sheet for this proposal no longer exists. Rescan or rebuild on the active sheet.'
+        return current
+      }
+      targetSheetName = target.name
       const res = applySheetProposal(target, proposal)
       appliedCount = res.appliedCount
       skippedLockedCells = res.skippedLockedCells
-      if (res.appliedCount === 0) return current
+      staleReason = res.staleReason
+      if (res.staleReason || res.appliedCount === 0) return current
       appliedRecord = res.appliedProposal
       return syncReactivePivots(
         cloneWithUpdatedSheet(
@@ -3839,20 +3900,38 @@ export function PureSheetsShell({
       setAppliedProposals(prev => [appliedRecord!, ...prev].slice(0, 30))
       refreshUniverSurface()
       showToast(`Applied: ${proposal.title}`)
+      recordLedgerOperation({
+        lane: 'user',
+        kind: 'sheet.advisor.apply',
+        summary: `Applied "${proposal.title}" on ${targetSheetName || activeSheet.name} (${appliedCount} change${appliedCount === 1 ? '' : 's'})`,
+        refs: filePath ? { path: filePath } : undefined,
+      })
     }
-    return { appliedCount, skippedLockedCells }
+    return { appliedCount, skippedLockedCells, staleReason }
   }
 
-  function revertAdvisorProposal(proposal: SheetProposal): void {
-    if (!proposal.appliedSnapshot) return
+  function revertAdvisorProposal(proposal: SheetProposal): {
+    revertedCount: number
+    conflictReason?: string
+  } {
+    if (!proposal.appliedSnapshot) return { revertedCount: 0 }
     let revertedCount = 0
+    let conflictReason: string | undefined
+    let targetSheetName = ''
+
     commitDocument(current => {
       const target = current.workbook.sheets.find(
         s => s.id === proposal.appliedSnapshot!.sheetId,
       )
-      if (!target) return current
+      if (!target) {
+        conflictReason = 'Target sheet no longer exists.'
+        return current
+      }
+      targetSheetName = target.name
       const res = revertSheetProposal(target, proposal)
       revertedCount = res.revertedCount
+      conflictReason = res.conflictReason
+      if (res.conflictReason || res.revertedCount === 0) return current
       return syncReactivePivots(
         cloneWithUpdatedSheet(
           current,
@@ -3866,7 +3945,14 @@ export function PureSheetsShell({
       setAppliedProposals(prev => prev.filter(p => p.id !== proposal.id))
       refreshUniverSurface()
       showToast(`Reverted: ${proposal.title}`)
+      recordLedgerOperation({
+        lane: 'user',
+        kind: 'sheet.advisor.revert',
+        summary: `Reverted "${proposal.title}" on ${targetSheetName || activeSheet.name}`,
+        refs: filePath ? { path: filePath } : undefined,
+      })
     }
+    return { revertedCount, conflictReason }
   }
 
   function moveSheet(sheetId: string, delta: -1 | 1): void {
@@ -4367,7 +4453,10 @@ export function PureSheetsShell({
           }}
         />}
 
-        {activeSheet.pivot && !compact && !showMobileCards && (
+        {activeSheet.pivot &&
+          isDedicatedPivotSheet(activeSheet.pivot) &&
+          !compact &&
+          !showMobileCards && (
           <PivotSlicerBar
             pivot={activeSheet.pivot}
             sourceSheetName={activePivotSource?.name}
