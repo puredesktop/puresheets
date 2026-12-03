@@ -213,7 +213,7 @@ export function FormulaBar({
   }
 
   return (
-    <Bar aria-label="Formula bar" $expanded={expanded}>
+    <Bar aria-label="Formula bar" data-ps-formula-bar="" $expanded={expanded}>
       <NameBoxWrap>
         <CellReference aria-label="Name box">{selectedCell}</CellReference>
         {namedRanges.length > 0 && onSelectNamedRange && (

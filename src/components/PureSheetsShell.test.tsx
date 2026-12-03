@@ -2655,3 +2655,136 @@ describe('Waves 1-5 Parity UX & Power Features', () => {
     expect(document.querySelector('[aria-label="Sheet formulas overview"]')?.textContent).toContain('C1:')
   })
 })
+
+describe('phone-first layout (≤640px and ?embed=mobile)', () => {
+  const originalMatchMedia = window.matchMedia
+  const originalUrl = window.location.href
+
+  function setPhone(phone: boolean): void {
+    window.matchMedia = ((query: string) => ({
+      matches: phone && query.includes('max-width: 640px'),
+      media: query,
+      onchange: null,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      addListener: () => undefined,
+      removeListener: () => undefined,
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia
+  }
+
+  afterEach(() => {
+    window.matchMedia = originalMatchMedia
+    window.history.replaceState(null, '', originalUrl)
+  })
+
+  function budgetWorkbook() {
+    const doc = createBlankWorkbook('Budget')
+    let sheet = doc.workbook.sheets[0]
+    for (const [key, value] of Object.entries({
+      A1: 'Item', B1: 'Qty', A2: 'Pens', B2: '3', A3: 'Paper', B3: '10',
+    })) sheet = upsertCell(sheet, key, value)
+    return { ...doc, workbook: { ...doc.workbook, sheets: [sheet] } }
+  }
+
+  const titleHeader = (container: Element) =>
+    (container.querySelector('input[aria-label="Workbook title"]') as HTMLInputElement).closest('header')
+
+  async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+  }
+
+  const buttonWithText = (container: Element, text: string) =>
+    [...container.querySelectorAll('button')].find(b => b.textContent?.trim() === text) as HTMLButtonElement
+
+  it('keeps the desktop layout on a wide viewport without the embed', async () => {
+    setPhone(false)
+    const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+    await act(async () => { await flushAsync() })
+    expect(container.querySelector('[data-testid="mobile-bar"]')).toBeNull()
+    expect(container.querySelector('[data-testid="mobile-card-row-editor"]')).toBeNull()
+    expect(document.querySelector('[data-mobile-chrome]')).toBeNull()
+    expect(titleHeader(container)?.hasAttribute('data-mobile-hidden')).toBe(false)
+  })
+
+  it('on a phone: one 48px bar replaces the header and ribbon, and cards are the default view', async () => {
+    setPhone(true)
+    const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+    await act(async () => { await flushAsync() })
+    expect(container.querySelector('[data-testid="mobile-bar"]')?.textContent).toContain('Budget')
+    expect(titleHeader(container)?.hasAttribute('data-mobile-hidden')).toBe(true)
+    expect(window.getComputedStyle(titleHeader(container) as Element).display).toBe('none')
+    expect(document.querySelector('[data-mobile-view="cards"]')).not.toBeNull()
+    expect(container.querySelectorAll('button[data-row]')).toHaveLength(2)
+    // The ribbon stays mounted for when the viewport widens again.
+    expect(container.querySelector('input[aria-label="Workbook title"]')).not.toBeNull()
+  })
+
+  it('saving a card writes the row back into the active sheet', async () => {
+    setPhone(true)
+    const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+    await act(async () => { await flushAsync() })
+    act(() => (container.querySelector('button[data-row="2"]') as HTMLButtonElement).click())
+    await typeInto(container.querySelector('input[name="col-1"]') as HTMLInputElement, '=B2*4')
+    await act(async () => { buttonWithText(container, 'Save').click(); await flushAsync() })
+    const sheet = agentContext.document!.workbook.sheets[0]
+    expect(sheet.cells.B3).toMatchObject({ value: '=B2*4', kind: 'formula' })
+    expect(sheet.cells.A3.value).toBe('Paper')
+  })
+
+  it('+ Add Row appends a new row from the phone', async () => {
+    setPhone(true)
+    const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+    await act(async () => { await flushAsync() })
+    act(() => buttonWithText(container, 'Add Row').click())
+    await typeInto(container.querySelector('input[name="col-0"]') as HTMLInputElement, 'Tape')
+    await act(async () => { buttonWithText(container, 'Save').click(); await flushAsync() })
+    expect(agentContext.document!.workbook.sheets[0].cells.A4?.value).toBe('Tape')
+    expect(container.querySelectorAll('button[data-row]')).toHaveLength(3)
+  })
+
+  it('the Grid / Cards toggle switches views in one tap', async () => {
+    setPhone(true)
+    const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+    await act(async () => { await flushAsync() })
+    const toggle = () => container.querySelector('[data-testid="mobile-view-toggle"]') as HTMLButtonElement
+    expect(toggle().textContent).toBe('Grid')
+    act(() => toggle().click())
+    expect(container.querySelector('[data-testid="mobile-card-row-editor"]')).toBeNull()
+    expect(document.querySelector('[data-mobile-view="grid"]')).not.toBeNull()
+    expect(toggle().textContent).toBe('Cards')
+    // Grid view: the ribbon comes back under Tools.
+    expect(titleHeader(container)?.hasAttribute('data-mobile-hidden')).toBe(true)
+    act(() => (container.querySelector('button[aria-label="Tools"]') as HTMLButtonElement).click())
+    expect(titleHeader(container)?.hasAttribute('data-mobile-hidden')).toBe(false)
+    act(() => toggle().click())
+    expect(container.querySelector('[data-testid="mobile-card-row-editor"]')).not.toBeNull()
+  })
+
+  it('?embed=mobile collapses the chrome to the mobile bar even on a wide viewport, grid first', async () => {
+    setPhone(false)
+    window.history.replaceState(null, '', '/?embed=mobile')
+    const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+    await act(async () => { await flushAsync() })
+    expect(container.querySelector('[data-testid="mobile-bar"]')).not.toBeNull()
+    expect(document.querySelector('[data-embed="mobile"]')).not.toBeNull()
+    expect(document.querySelector('[data-mobile-view="grid"]')).not.toBeNull()
+    expect(titleHeader(container)?.hasAttribute('data-mobile-hidden')).toBe(true)
+  })
+
+  it('held beside the room, compact wins over the phone layout', async () => {
+    setPhone(true)
+    compactInRoom.current = true
+    try {
+      const { container } = render(<PureSheetsShell initialDocument={budgetWorkbook()} />)
+      await act(async () => { await flushAsync() })
+      expect(container.querySelector('[data-testid="mobile-bar"]')).toBeNull()
+      expect(container.querySelector('[data-testid="mobile-card-row-editor"]')).toBeNull()
+    } finally {
+      compactInRoom.current = false
+    }
+  })
+})

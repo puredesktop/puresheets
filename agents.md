@@ -140,6 +140,18 @@ newest first. Cell values are capped in size and writes are bounded per
 call; the trust boundary derives each cell's kind from its value, so a
 formula is a formula regardless of what the call claimed.
 
+### Phone layout
+
+At ≤640px, or when loaded with `?embed=mobile` (also `?embed=mobile=1` or
+`?embed=1&mobile=1`, as PureMobile does), the desktop header and ribbon
+give way to one 48px bar, and `<html>` carries `data-embed="mobile"`.
+On a phone the default view is **Cards**: row 0 is the header and each
+non-blank row under it is a card (`lib/mobileRows.ts`). Saving a card
+writes that row through the same path as a grid edit, so locked cells
+are skipped and undo works. A person may be looking at cards rather
+than the grid: name rows by their number and header values, not only
+by A1 address.
+
 ## Read-First Workflow
 
 For a new deliverable, call `createWorkbook` with a descriptive title before
