@@ -48,6 +48,7 @@ import {
   RemoveFormatting,
   Scissors,
   Search,
+  Sparkles,
   Strikethrough,
   Table,
   Table2,
@@ -330,6 +331,8 @@ export function CommandBar({
   onImportExport,
   onToggleAgentActivity,
   onToggleInspector,
+  onOpenAdvisor,
+  advisorOpen = false,
   onOpenCommandPalette,
   agentLogCount = 0,
 }: {
@@ -441,6 +444,8 @@ export function CommandBar({
   onImportExport: (action: ImportExportAction) => void
   onToggleAgentActivity: () => void
   onToggleInspector?: () => void
+  onOpenAdvisor?: () => void
+  advisorOpen?: boolean
   onOpenCommandPalette?: () => void
   agentLogCount?: number
 }): React.ReactElement {
@@ -544,6 +549,17 @@ export function CommandBar({
           >
             <PlatformIcon icon={Search} size={15} /> <span>Find</span>
           </ToolTextButton>
+          {onOpenAdvisor && (
+            <ToolTextButton
+              type="button"
+              title="Local Formula & Cleanup Advisor"
+              aria-label="Formula and cleanup advisor"
+              aria-pressed={advisorOpen}
+              onClick={onOpenAdvisor}
+            >
+              <PlatformIcon icon={Sparkles} size={14} /> <span>Advisor</span>
+            </ToolTextButton>
+          )}
           {onOpenCommandPalette && (
             <ToolTextButton
               type="button"

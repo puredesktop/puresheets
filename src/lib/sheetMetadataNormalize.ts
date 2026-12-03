@@ -324,6 +324,9 @@ export function normalizePivotDefinition(
           : [],
       )
     : undefined
+  const slicerColumns = Array.isArray(input.slicerColumns)
+    ? normalizeIndexList(input.slicerColumns)
+    : undefined
   return {
     id: input.id,
     sourceSheetId: input.sourceSheetId,
@@ -332,6 +335,8 @@ export function normalizePivotDefinition(
     columns: Array.isArray(input.columns) ? parseFields(input.columns) : [],
     values,
     filters: filters?.length ? filters : undefined,
+    ...(slicerColumns?.length ? { slicerColumns } : {}),
+    ...(typeof input.autoRefresh === 'boolean' ? { autoRefresh: input.autoRefresh } : {}),
     refreshedAt:
       typeof input.refreshedAt === 'string'
         ? input.refreshedAt

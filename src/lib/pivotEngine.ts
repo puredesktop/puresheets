@@ -3,6 +3,8 @@ import type {
   PivotAggregate,
   PivotDefinition,
   PivotFieldRef,
+  PivotFilterRef,
+  PureSheetsDocument,
   SheetCell,
   WorkbookSheet,
 } from '../types'
@@ -24,7 +26,97 @@ export interface InferredPivotField extends PivotFieldRef {
   sampleValues: string[]
 }
 
-function parseBounds(rangeToken: string) {
+export interface PivotSlicerOption {
+  value: string
+  /** Number of rows matching all *other* active slicers that have this value. */
+  matchCount: number
+  /** Whether this value is currently selected (active). */
+  selected: boolean
+}
+
+export interface PivotSlicerGroup {
+  columnIndex: number
+  label: string
+  options: PivotSlicerOption[]
+  allSelected: boolean
+  selectedCount: number
+  totalDistinct: number
+  /** Total rows passing all *other* slicers for this field. */
+  availableRows: number
+}
+
+export interface PivotDrillDownRow {
+  /** 0-based row index in the source sheet. */
+  rowIndex: number
+  /** 1-based display row number in the source sheet (e.g. 2 for A2). */
+  rowNumber: number
+  /** Top-left A1 cell reference for jumping directly to this row. */
+  anchorCell: string
+  /** Full source row range in A1 form (e.g. A2:D2). */
+  rowRange: string
+  /** Ordered cell values matching `headers`. */
+  values: string[]
+  /** Column index -> value map. */
+  cellsByCol: Record<number, string>
+}
+
+export interface PivotDrillDownResult {
+  pivotCell: string
+  rowLabel: string
+  colLabel: string | null
+  valueLabel: string
+  aggregate: PivotAggregate
+  aggregatedValue: string
+  isGrandTotalRow: boolean
+  isGrandTotalCol: boolean
+  sourceSheetId: string
+  sourceSheetName: string
+  headers: string[]
+  columnIndices: number[]
+  rows: PivotDrillDownRow[]
+}
+
+interface ParsedBounds {
+  startRow: number
+  startColumn: number
+  endRow: number
+  endColumn: number
+}
+
+interface SourceRecord {
+  rowIndex: number
+  values: Map<number, string>
+}
+
+interface DataColumnSpec {
+  cKey: string | null
+  cLabel: string | null
+  vfIndex: number
+  label: string
+}
+
+interface PivotComputationModel {
+  bounds: ParsedBounds
+  headers: string[]
+  columnIndices: number[]
+  rowFields: PivotFieldRef[]
+  colFields: PivotFieldRef[]
+  valueFields: Array<{ columnIndex: number; label: string; aggregate: PivotAggregate }>
+  records: SourceRecord[]
+  rowKeys: string[]
+  rowTupleMap: Map<string, string[]>
+  colKeys: string[]
+  colTupleMap: Map<string, string[]>
+  buckets: Map<string, SourceRecord[]>
+  rowTotals: Map<string, SourceRecord[]>
+  colTotals: Map<string, SourceRecord[]>
+  grandSums: number[]
+  rowHeaderColCount: number
+  hasCrossTab: boolean
+  dataColumnSpecs: DataColumnSpec[]
+}
+
+function parseBounds(rangeToken: string): ParsedBounds | null {
   const norm = normalizeRangeToken(rangeToken)
   if (!norm) return null
   const [a, b] = norm.split(':')
@@ -37,6 +129,42 @@ function parseBounds(rangeToken: string) {
     endRow: Math.max(s.row, e.row),
     endColumn: Math.max(s.column, e.column),
   }
+}
+
+function extractAllSourceRecords(
+  source: WorkbookSheet,
+  bounds: ParsedBounds,
+  workbook?: FormulaWorkbook,
+): SourceRecord[] {
+  const all: SourceRecord[] = []
+  const maxRows = Math.min(bounds.endRow, bounds.startRow + 25_000)
+  for (let row = bounds.startRow + 1; row <= maxRows; row += 1) {
+    const rec = new Map<number, string>()
+    let anyNonBlank = false
+    for (let col = bounds.startColumn; col <= bounds.endColumn; col += 1) {
+      const v = computedCellValue(source, cellKey(row, col), workbook).trim()
+      rec.set(col, v)
+      if (v !== '') anyNonBlank = true
+    }
+    if (!anyNonBlank) continue
+    all.push({ rowIndex: row, values: rec })
+  }
+  return all
+}
+
+function matchesFilters(
+  rec: SourceRecord,
+  filters: PivotFilterRef[] | undefined,
+  ignoreColumnIndex?: number,
+): boolean {
+  if (!filters?.length) return true
+  return filters.every(f => {
+    if (ignoreColumnIndex !== undefined && f.columnIndex === ignoreColumnIndex) {
+      return true
+    }
+    const val = rec.values.get(f.columnIndex) || '(Blank)'
+    return f.selectedValues.includes(val)
+  })
 }
 
 export function inferPivotFields(
@@ -194,63 +322,26 @@ function roundClean(n: number): string {
   return String(Number(n.toFixed(6)))
 }
 
-/**
- * Pure pivot computation: produces a normal, protected derived WorkbookSheet
- * with row grouping, optional column cross-tab, multi-value aggregates, filters,
- * and grand totals.
- */
-export function computePivotSheet(
+function buildPivotModel(
   source: WorkbookSheet,
   def: PivotDefinition,
-  targetMeta: { id: string; name: string },
   workbook?: FormulaWorkbook,
-): WorkbookSheet {
+): PivotComputationModel | null {
   const bounds = parseBounds(def.sourceRange)
-  const cells: Record<string, SheetCell> = {}
-  const signature = computePivotSourceSignature(source, def.sourceRange, workbook)
-  const refreshedDef: PivotDefinition = {
-    ...def,
-    refreshedAt: new Date().toISOString(),
-    sourceSignature: signature,
+  if (!bounds || (!def.rows.length && !def.values.length)) return null
+
+  const headers: string[] = []
+  const columnIndices: number[] = []
+  for (let col = bounds.startColumn; col <= bounds.endColumn; col += 1) {
+    columnIndices.push(col)
+    headers.push(
+      displayCellValue(source, cellKey(bounds.startRow, col), workbook).trim() ||
+        `Col ${columnLabel(col)}`,
+    )
   }
 
-  if (!bounds || (!def.rows.length && !def.values.length)) {
-    cells['A1'] = {
-      value: 'Configure row and value fields in the Pivot inspector.',
-      kind: 'text',
-      style: { italic: true, textColor: '#666c75' },
-    }
-    return {
-      id: targetMeta.id,
-      name: targetMeta.name,
-      rowCount: DEFAULT_ROW_COUNT,
-      columnCount: DEFAULT_COLUMN_COUNT,
-      cells,
-      pivot: refreshedDef,
-    }
-  }
-
-  // Extract filtered data rows
-  const records: Array<Map<number, string>> = []
-  const maxRows = Math.min(bounds.endRow, bounds.startRow + 25_000)
-  for (let row = bounds.startRow + 1; row <= maxRows; row += 1) {
-    const rec = new Map<number, string>()
-    let anyNonBlank = false
-    for (let col = bounds.startColumn; col <= bounds.endColumn; col += 1) {
-      const v = computedCellValue(source, cellKey(row, col), workbook).trim()
-      rec.set(col, v)
-      if (v !== '') anyNonBlank = true
-    }
-    if (!anyNonBlank) continue
-    if (def.filters?.length) {
-      const pass = def.filters.every(f => {
-        const val = rec.get(f.columnIndex) || '(Blank)'
-        return f.selectedValues.includes(val)
-      })
-      if (!pass) continue
-    }
-    records.push(rec)
-  }
+  const allRecords = extractAllSourceRecords(source, bounds, workbook)
+  const records = allRecords.filter(rec => matchesFilters(rec, def.filters))
 
   const rowFields = def.rows
   const colFields = def.columns ?? []
@@ -258,19 +349,18 @@ export function computePivotSheet(
     ? def.values
     : [{ columnIndex: bounds.startColumn, label: 'Rows', aggregate: 'count' as PivotAggregate }]
 
-  // Collect distinct row-group tuples and column-group tuples
   const rowKeys: string[] = []
   const rowTupleMap = new Map<string, string[]>()
   const colKeys: string[] = []
   const colTupleMap = new Map<string, string[]>()
 
-  const buckets = new Map<string, Array<Map<number, string>>>()
-  const rowTotals = new Map<string, Array<Map<number, string>>>()
-  const colTotals = new Map<string, Array<Map<number, string>>>()
+  const buckets = new Map<string, SourceRecord[]>()
+  const rowTotals = new Map<string, SourceRecord[]>()
+  const colTotals = new Map<string, SourceRecord[]>()
 
   for (const rec of records) {
     const rTuple = rowFields.length
-      ? rowFields.map(f => rec.get(f.columnIndex) || '(Blank)')
+      ? rowFields.map(f => rec.values.get(f.columnIndex) || '(Blank)')
       : ['All']
     const rKey = rTuple.join('\u0001')
     if (!rowTupleMap.has(rKey)) {
@@ -279,7 +369,7 @@ export function computePivotSheet(
     }
 
     const cTuple = colFields.length
-      ? colFields.map(f => rec.get(f.columnIndex) || '(Blank)')
+      ? colFields.map(f => rec.values.get(f.columnIndex) || '(Blank)')
       : ['']
     const cKey = cTuple.join('\u0001')
     if (!colTupleMap.has(cKey)) {
@@ -304,11 +394,10 @@ export function computePivotSheet(
   rowKeys.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
   colKeys.sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
 
-  // Grand sum per value field (for percent-of-total)
   const grandSums = valueFields.map(vf => {
     let sum = 0
     for (const rec of records) {
-      const n = Number(rec.get(vf.columnIndex) ?? '')
+      const n = Number(rec.values.get(vf.columnIndex) ?? '')
       if (Number.isFinite(n)) sum += n
     }
     return sum
@@ -317,25 +406,27 @@ export function computePivotSheet(
   const rowHeaderColCount = Math.max(1, rowFields.length)
   const hasCrossTab = colFields.length > 0
 
-  // Row 0: Header row
-  const headers: string[] = rowFields.length
-    ? rowFields.map(f => f.label)
-    : ['Summary']
-
-  const dataColumnSpecs: Array<{
-    cKey: string | null // null = grand total across columns
-    vfIndex: number
-    label: string
-  }> = []
-
-  for (const cKey of colKeys) {
-    const cLabel = (colTupleMap.get(cKey) ?? []).filter(Boolean).join(' / ')
+  const dataColumnSpecs: DataColumnSpec[] = []
+  if (colKeys.length > 0) {
+    for (const cKey of colKeys) {
+      const cLabel = (colTupleMap.get(cKey) ?? []).filter(Boolean).join(' / ')
+      valueFields.forEach((vf, vfIndex) => {
+        const base = `${aggLabel(vf.aggregate)} of ${vf.label}`
+        dataColumnSpecs.push({
+          cKey,
+          cLabel: hasCrossTab ? cLabel : null,
+          vfIndex,
+          label: hasCrossTab ? `${cLabel} · ${base}` : base,
+        })
+      })
+    }
+  } else if (!hasCrossTab) {
     valueFields.forEach((vf, vfIndex) => {
-      const base = `${aggLabel(vf.aggregate)} of ${vf.label}`
       dataColumnSpecs.push({
-        cKey,
+        cKey: '',
+        cLabel: null,
         vfIndex,
-        label: hasCrossTab ? `${cLabel} · ${base}` : base,
+        label: `${aggLabel(vf.aggregate)} of ${vf.label}`,
       })
     })
   }
@@ -344,13 +435,91 @@ export function computePivotSheet(
     valueFields.forEach((vf, vfIndex) => {
       dataColumnSpecs.push({
         cKey: null,
+        cLabel: 'Total',
         vfIndex,
         label: `Total · ${aggLabel(vf.aggregate)} of ${vf.label}`,
       })
     })
   }
 
-  headers.forEach((h, c) => {
+  return {
+    bounds,
+    headers,
+    columnIndices,
+    rowFields,
+    colFields,
+    valueFields,
+    records,
+    rowKeys,
+    rowTupleMap,
+    colKeys,
+    colTupleMap,
+    buckets,
+    rowTotals,
+    colTotals,
+    grandSums,
+    rowHeaderColCount,
+    hasCrossTab,
+    dataColumnSpecs,
+  }
+}
+
+/**
+ * Pure pivot computation: produces a normal, protected derived WorkbookSheet
+ * with row grouping, optional column cross-tab, multi-value aggregates, filters,
+ * and grand totals.
+ */
+export function computePivotSheet(
+  source: WorkbookSheet,
+  def: PivotDefinition,
+  targetMeta: { id: string; name: string },
+  workbook?: FormulaWorkbook,
+): WorkbookSheet {
+  const cells: Record<string, SheetCell> = {}
+  const signature = computePivotSourceSignature(source, def.sourceRange, workbook)
+  const refreshedDef: PivotDefinition = {
+    ...def,
+    refreshedAt: new Date().toISOString(),
+    sourceSignature: signature,
+  }
+
+  const model = buildPivotModel(source, def, workbook)
+  if (!model) {
+    cells['A1'] = {
+      value: 'Configure row and value fields in the Pivot inspector.',
+      kind: 'text',
+      style: { italic: true, textColor: '#666c75' },
+    }
+    return {
+      id: targetMeta.id,
+      name: targetMeta.name,
+      rowCount: DEFAULT_ROW_COUNT,
+      columnCount: DEFAULT_COLUMN_COUNT,
+      cells,
+      pivot: refreshedDef,
+    }
+  }
+
+  const {
+    rowFields,
+    valueFields,
+    records,
+    rowKeys,
+    rowTupleMap,
+    buckets,
+    rowTotals,
+    colTotals,
+    grandSums,
+    rowHeaderColCount,
+    dataColumnSpecs,
+  } = model
+
+  // Row 0: Header row
+  const pivotHeaders: string[] = rowFields.length
+    ? rowFields.map(f => f.label)
+    : ['Summary']
+
+  pivotHeaders.forEach((h, c) => {
     cells[cellKey(0, c)] = { value: h, kind: 'text', style: HEADER_STYLE }
   })
   dataColumnSpecs.forEach((spec, idx) => {
@@ -379,7 +548,7 @@ export function computePivotSheet(
           ? rowTotals.get(rKey) ?? []
           : buckets.get(`${rKey}\u0002${spec.cKey}`) ?? []
       const nums = recs
-        .map(rec => Number(rec.get(vf.columnIndex) ?? ''))
+        .map(rec => Number(rec.values.get(vf.columnIndex) ?? ''))
         .filter(Number.isFinite)
       const val = aggregateValues(nums, recs.length, vf.aggregate, grandSums[spec.vfIndex])
       const text = roundClean(val)
@@ -408,7 +577,7 @@ export function computePivotSheet(
     const recs =
       spec.cKey === null ? records : colTotals.get(spec.cKey) ?? []
     const nums = recs
-      .map(rec => Number(rec.get(vf.columnIndex) ?? ''))
+      .map(rec => Number(rec.values.get(vf.columnIndex) ?? ''))
       .filter(Number.isFinite)
     const val = aggregateValues(nums, recs.length, vf.aggregate, grandSums[spec.vfIndex])
     cells[cellKey(totalRow, rowHeaderColCount + idx)] = {
@@ -430,5 +599,403 @@ export function computePivotSheet(
     frozenRows: 1,
     protection: { lockedRanges: [usedRange] },
     pivot: refreshedDef,
+  }
+}
+
+/**
+ * Determine which columns should appear as interactive Slicers on a pivot sheet.
+ * Uses explicit `def.slicerColumns` when present, otherwise auto-selects up to
+ * 2 categorical (non-numeric) fields from the source table.
+ */
+export function resolvePivotSlicerColumns(
+  source: WorkbookSheet,
+  def: PivotDefinition,
+  workbook?: FormulaWorkbook,
+): number[] {
+  const fields = inferPivotFields(source, def.sourceRange, workbook)
+  const validCols = new Set(fields.map(f => f.columnIndex))
+  if (def.slicerColumns !== undefined) {
+    return def.slicerColumns.filter(col => validCols.has(col))
+  }
+  const categorical = fields.filter(f => !f.isNumeric && f.distinctCount > 0 && f.distinctCount <= 24)
+  if (categorical.length > 0) {
+    return categorical.slice(0, 2).map(f => f.columnIndex)
+  }
+  return def.rows.slice(0, 1).map(r => r.columnIndex).filter(col => validCols.has(col))
+}
+
+/**
+ * Compute interactive Slicer groups with live cross-filtered match counts for each
+ * distinct value chip.
+ */
+export function computePivotSlicerGroups(
+  source: WorkbookSheet,
+  def: PivotDefinition,
+  workbook?: FormulaWorkbook,
+  columnIndices?: number[],
+): PivotSlicerGroup[] {
+  const bounds = parseBounds(def.sourceRange)
+  if (!bounds) return []
+  const fields = inferPivotFields(source, def.sourceRange, workbook)
+  const fieldByCol = new Map(fields.map(f => [f.columnIndex, f]))
+  const targetCols = columnIndices ?? resolvePivotSlicerColumns(source, def, workbook)
+  if (!targetCols.length) return []
+
+  const allRecords = extractAllSourceRecords(source, bounds, workbook)
+
+  return targetCols.flatMap(colIndex => {
+    const field = fieldByCol.get(colIndex)
+    if (!field) return []
+    const distinctValues = new Set<string>()
+    for (const rec of allRecords) {
+      distinctValues.add(rec.values.get(colIndex) || '(Blank)')
+    }
+    const sortedValues = [...distinctValues].sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true }),
+    )
+
+    // Cross-filter: apply all OTHER active slicers to compute live match counts
+    const peerRecords = allRecords.filter(rec =>
+      matchesFilters(rec, def.filters, colIndex),
+    )
+    const counts = new Map<string, number>()
+    for (const rec of peerRecords) {
+      const val = rec.values.get(colIndex) || '(Blank)'
+      counts.set(val, (counts.get(val) ?? 0) + 1)
+    }
+
+    const activeFilter = def.filters?.find(f => f.columnIndex === colIndex)
+    const selectedSet = activeFilter
+      ? new Set(activeFilter.selectedValues)
+      : new Set(sortedValues)
+
+    const options: PivotSlicerOption[] = sortedValues.map(value => ({
+      value,
+      matchCount: counts.get(value) ?? 0,
+      selected: selectedSet.has(value),
+    }))
+
+    const selectedCount = options.filter(o => o.selected).length
+    const allSelected = !activeFilter || selectedCount === options.length
+
+    return [
+      {
+        columnIndex: colIndex,
+        label: field.label,
+        options,
+        allSelected,
+        selectedCount,
+        totalDistinct: options.length,
+        availableRows: peerRecords.length,
+      },
+    ]
+  })
+}
+
+/**
+ * Toggle a single slicer value chip.
+ * - When the slicer is currently unfiltered ("All"), clicking a chip isolates
+ *   that value immediately in one click (standard BI slicer UX).
+ * - Otherwise toggles the value in the multi-select set; if every distinct value
+ *   ends up selected, normalizes by removing the filter entry ("All").
+ */
+export function togglePivotSlicerValue(
+  def: PivotDefinition,
+  field: PivotFieldRef,
+  value: string,
+  allDistinctValues: string[],
+): PivotDefinition {
+  const existingFilters = def.filters ?? []
+  const current = existingFilters.find(f => f.columnIndex === field.columnIndex)
+
+  let nextSelected: string[]
+  if (!current) {
+    // Transition from unfiltered "All" -> isolate clicked value
+    nextSelected = [value]
+  } else if (current.selectedValues.includes(value)) {
+    nextSelected = current.selectedValues.filter(v => v !== value)
+  } else {
+    nextSelected = [...current.selectedValues, value]
+  }
+
+  const allSelected =
+    allDistinctValues.length > 0 &&
+    allDistinctValues.every(v => nextSelected.includes(v))
+
+  const otherFilters = existingFilters.filter(
+    f => f.columnIndex !== field.columnIndex,
+  )
+  const nextFilters = allSelected
+    ? otherFilters
+    : [
+        ...otherFilters,
+        {
+          columnIndex: field.columnIndex,
+          label: field.label,
+          selectedValues: nextSelected,
+        },
+      ]
+
+  return {
+    ...def,
+    filters: nextFilters.length ? nextFilters : undefined,
+  }
+}
+
+/** Select all values for a slicer field (clears its active filter restriction). */
+export function selectAllPivotSlicer(
+  def: PivotDefinition,
+  columnIndex: number,
+): PivotDefinition {
+  const nextFilters = (def.filters ?? []).filter(
+    f => f.columnIndex !== columnIndex,
+  )
+  return {
+    ...def,
+    filters: nextFilters.length ? nextFilters : undefined,
+  }
+}
+
+/** Clear all selected values for a slicer field (0 rows match until chips are picked). */
+export function clearPivotSlicer(
+  def: PivotDefinition,
+  field: PivotFieldRef,
+): PivotDefinition {
+  const otherFilters = (def.filters ?? []).filter(
+    f => f.columnIndex !== field.columnIndex,
+  )
+  return {
+    ...def,
+    filters: [
+      ...otherFilters,
+      {
+        columnIndex: field.columnIndex,
+        label: field.label,
+        selectedValues: [],
+      },
+    ],
+  }
+}
+
+/** Add or remove a column from the pivot's visible Slicer bar. */
+export function togglePivotSlicerField(
+  def: PivotDefinition,
+  columnIndex: number,
+  currentResolvedColumns: number[],
+): PivotDefinition {
+  const has = currentResolvedColumns.includes(columnIndex)
+  const nextCols = has
+    ? currentResolvedColumns.filter(c => c !== columnIndex)
+    : [...currentResolvedColumns, columnIndex]
+  // Also clear any active filter on a removed slicer so hidden filters don't confuse users
+  const nextFilters = has
+    ? (def.filters ?? []).filter(f => f.columnIndex !== columnIndex)
+    : def.filters
+  return {
+    ...def,
+    slicerColumns: nextCols,
+    filters: nextFilters?.length ? nextFilters : undefined,
+  }
+}
+
+/**
+ * Click-through drill-down: maps any aggregated cell on a pivot sheet (regular
+ * data cell, cross-tab row total, column total, or Grand Total) back to the exact
+ * contributing source rows.
+ */
+export function resolvePivotCellDrillDown(
+  source: WorkbookSheet,
+  pivotSheet: WorkbookSheet,
+  pivotCellKey: string,
+  workbook?: FormulaWorkbook,
+): PivotDrillDownResult | null {
+  const def = pivotSheet.pivot
+  if (!def) return null
+  const pos = parseCellKey(pivotCellKey)
+  if (!pos) return null
+
+  const model = buildPivotModel(source, def, workbook)
+  if (!model) return null
+
+  const {
+    bounds,
+    headers,
+    columnIndices,
+    valueFields,
+    records,
+    rowKeys,
+    rowTupleMap,
+    buckets,
+    rowTotals,
+    colTotals,
+    grandSums,
+    rowHeaderColCount,
+    dataColumnSpecs,
+  } = model
+
+  // Must be on a data row (1..rowKeys.length) or the Grand Total row (rowKeys.length + 1)
+  const totalRow = rowKeys.length + 1
+  if (pos.row < 1 || pos.row > totalRow) return null
+  // Must be in the aggregated value columns (not the row header columns)
+  const specIdx = pos.column - rowHeaderColCount
+  if (specIdx < 0 || specIdx >= dataColumnSpecs.length) return null
+
+  const spec = dataColumnSpecs[specIdx]
+  const vf = valueFields[spec.vfIndex]
+  const isGrandTotalRow = pos.row === totalRow
+  const isGrandTotalCol = spec.cKey === null
+
+  let contributing: SourceRecord[]
+  let rowLabel: string
+
+  if (isGrandTotalRow) {
+    rowLabel = 'Grand Total'
+    contributing =
+      spec.cKey === null ? records : colTotals.get(spec.cKey) ?? []
+  } else {
+    const rKey = rowKeys[pos.row - 1]
+    if (rKey === undefined) return null
+    rowLabel = (rowTupleMap.get(rKey) ?? ['']).join(' / ')
+    contributing =
+      spec.cKey === null
+        ? rowTotals.get(rKey) ?? []
+        : buckets.get(`${rKey}\u0002${spec.cKey}`) ?? []
+  }
+
+  const nums = contributing
+    .map(rec => Number(rec.values.get(vf.columnIndex) ?? ''))
+    .filter(Number.isFinite)
+  const aggregatedVal = aggregateValues(
+    nums,
+    contributing.length,
+    vf.aggregate,
+    grandSums[spec.vfIndex],
+  )
+
+  const rows: PivotDrillDownRow[] = contributing.map(rec => {
+    const cellsByCol: Record<number, string> = {}
+    const values = columnIndices.map(col => {
+      const v = rec.values.get(col) ?? ''
+      cellsByCol[col] = v
+      return v
+    })
+    const anchorCell = cellKey(rec.rowIndex, bounds.startColumn)
+    const endCell = cellKey(rec.rowIndex, bounds.endColumn)
+    return {
+      rowIndex: rec.rowIndex,
+      rowNumber: rec.rowIndex + 1,
+      anchorCell,
+      rowRange: `${anchorCell}:${endCell}`,
+      values,
+      cellsByCol,
+    }
+  })
+
+  return {
+    pivotCell: pivotCellKey.toUpperCase(),
+    rowLabel,
+    colLabel: spec.cLabel,
+    valueLabel: `${aggLabel(vf.aggregate)} of ${vf.label}`,
+    aggregate: vf.aggregate,
+    aggregatedValue: roundClean(aggregatedVal),
+    isGrandTotalRow,
+    isGrandTotalCol,
+    sourceSheetId: source.id,
+    sourceSheetName: source.name,
+    headers,
+    columnIndices,
+    rows,
+  }
+}
+
+/**
+ * Recompute all live reactive pivot sheets in a workbook whose source sheet changed
+ * (or whose source signature is stale). Respects `autoRefresh === false` (paused).
+ * Returns the original sheets array reference if nothing needed recomputation.
+ */
+export function recomputeReactivePivotsInSheets(
+  sheets: WorkbookSheet[],
+  workbook: FormulaWorkbook,
+  changedSheetId?: string,
+): { sheets: WorkbookSheet[]; updatedSheetIds: string[] } {
+  const byId = new Map(sheets.map(s => [s.id, s]))
+  const updatedSheetIds: string[] = []
+  let anyChanged = false
+
+  const nextSheets = sheets.map(sheet => {
+    const pivot = sheet.pivot
+    if (!pivot || pivot.autoRefresh === false) return sheet
+    if (changedSheetId && pivot.sourceSheetId !== changedSheetId) return sheet
+    const source = byId.get(pivot.sourceSheetId)
+    if (!source) return sheet
+    if (!isPivotStale(sheet, source, workbook)) return sheet
+
+    const recomputed = computePivotSheet(
+      source,
+      pivot,
+      { id: sheet.id, name: sheet.name },
+      workbook,
+    )
+    anyChanged = true
+    updatedSheetIds.push(sheet.id)
+    return {
+      ...sheet,
+      cells: recomputed.cells,
+      rowCount: recomputed.rowCount,
+      columnCount: recomputed.columnCount,
+      frozenRows: recomputed.frozenRows,
+      protection: recomputed.protection,
+      pivot: recomputed.pivot,
+    }
+  })
+
+  return {
+    sheets: anyChanged ? nextSheets : sheets,
+    updatedSheetIds,
+  }
+}
+
+/**
+ * Recompute reactive pivot sheets inside a PureSheetsDocument when source cells change.
+ * Returns the exact same document reference when no reactive pivot changed.
+ */
+export function recomputeDocumentPivots(
+  document: PureSheetsDocument,
+  changedSheetId?: string,
+): { document: PureSheetsDocument; updatedSheetIds: string[] } {
+  const { sheets, updatedSheetIds } = recomputeReactivePivotsInSheets(
+    document.workbook.sheets,
+    document.workbook,
+    changedSheetId,
+  )
+  if (!updatedSheetIds.length) {
+    return { document, updatedSheetIds }
+  }
+  return {
+    document: {
+      ...document,
+      metadata: {
+        ...document.metadata,
+        updatedAt: new Date().toISOString(),
+      },
+      workbook: {
+        ...document.workbook,
+        sheets,
+      },
+    },
+    updatedSheetIds,
+  }
+}
+
+/**
+ * Detach a reactive pivot sheet into a regular, unlocked static sheet containing
+ * its materialized cells so the user can edit values freely.
+ */
+export function detachPivotSheet(sheet: WorkbookSheet): WorkbookSheet {
+  if (!sheet.pivot) return sheet
+  return {
+    ...sheet,
+    pivot: undefined,
+    protection: undefined,
   }
 }

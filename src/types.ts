@@ -189,7 +189,7 @@ export interface PivotFilterRef {
   selectedValues: string[]
 }
 
-/** Derived pivot-table projection owned by a destination sheet (Wave 5). */
+/** Derived pivot-table projection owned by a destination sheet (Wave 5 / Phase 12 Live Reactive). */
 export interface PivotDefinition {
   id: string
   sourceSheetId: string
@@ -198,6 +198,10 @@ export interface PivotDefinition {
   columns: PivotFieldRef[]
   values: PivotValueRef[]
   filters?: PivotFilterRef[]
+  /** Columns surfaced as interactive filter-chip Slicers in the Pivot bar. */
+  slicerColumns?: number[]
+  /** When true (or omitted), automatically recomputes when source cells change. */
+  autoRefresh?: boolean
   refreshedAt: string
   sourceSignature?: string
   /** Optional output placement/size bounds preserved for Excel and Analyze pivots. */

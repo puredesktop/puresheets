@@ -1,12 +1,15 @@
 import { useMemo, useState } from 'react'
 import type React from 'react'
-import styled from 'styled-components'
+import styled, { css } from 'styled-components'
 import {
   ArrowDown,
   ArrowUp,
+  Pause,
+  Radio,
   RefreshCw,
   RotateCcw,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-react'
 import { PlatformIcon } from '@purescience/platform-ui/components/chrome/PlatformIcon'
@@ -25,14 +28,22 @@ import {
   extractFormulaPrecedents,
   traceDependents,
 } from '../lib/formulaCatalog'
-import { inferPivotFields, isPivotStale } from '../lib/pivotEngine'
+import {
+  inferPivotFields,
+  isPivotStale,
+  resolvePivotSlicerColumns,
+  togglePivotSlicerField,
+} from '../lib/pivotEngine'
 import { computedCellValue, isFormulaError } from '../lib/workbookModel'
 import type { InvalidCellFlag } from '../lib/sheetDataFeatures'
+import type { SheetProposal } from '../lib/sheetAdvisorEngine'
+import { FormulaCleanupAdvisor } from './FormulaCleanupAdvisor'
 
 export type InspectorTab =
   | 'rules'
   | 'validate'
   | 'pivot'
+  | 'advisor'
   | 'names'
   | 'audit'
   | 'activity'
@@ -100,6 +111,11 @@ export function InspectorRail({
   onCreatePivotFromSelection,
   onUpdatePivotDefinition,
   onRefreshPivot,
+  onDetachPivot,
+  // Local Formula & Cleanup Advisor
+  appliedProposals,
+  onApplyProposal,
+  onRevertProposal,
   // Agent activity
   onRevertAgentEntry,
 }: {
@@ -125,6 +141,13 @@ export function InspectorRail({
   onCreatePivotFromSelection: () => void
   onUpdatePivotDefinition: (def: PivotDefinition) => void
   onRefreshPivot: () => void
+  onDetachPivot?: () => void
+  appliedProposals?: SheetProposal[]
+  onApplyProposal?: (proposal: SheetProposal) => {
+    appliedCount: number
+    skippedLockedCells: string[]
+  }
+  onRevertProposal?: (proposal: SheetProposal) => void
   onRevertAgentEntry: (entry: AgentLogEntry) => void
 }): React.ReactElement {
   // CF builder state
@@ -183,11 +206,16 @@ export function InspectorRail({
   const pivotStale = pivotDef
     ? isPivotStale(activeSheet, pivotSourceSheet, document.workbook)
     : false
+  const resolvedSlicerCols = useMemo(() => {
+    if (!pivotDef || !pivotSourceSheet) return []
+    return resolvePivotSlicerColumns(pivotSourceSheet, pivotDef, document.workbook)
+  }, [pivotDef, pivotSourceSheet, document.workbook])
 
   const tabs: Array<{ id: InspectorTab; label: string }> = [
     { id: 'rules', label: 'Rules' },
     { id: 'validate', label: 'Valid' },
     { id: 'pivot', label: 'Pivot' },
+    { id: 'advisor', label: 'Advisor' },
     { id: 'names', label: 'Names' },
     { id: 'audit', label: 'Audit' },
     { id: 'activity', label: 'Log' },
@@ -538,13 +566,88 @@ export function InspectorRail({
                     <SectionHead>Pivot · {pivotDef.sourceRange}</SectionHead>
                     <ItemSub>
                       Source: {pivotSourceSheet?.name ?? 'Missing sheet'}
-                      {pivotStale ? ' · Stale' : ' · Up to date'}
+                      {pivotStale
+                        ? ' · Stale'
+                        : pivotDef.autoRefresh !== false
+                        ? ' · Live Sync'
+                        : ' · Manual'}
                     </ItemSub>
                   </div>
-                  <QuietBtn type="button" onClick={onRefreshPivot}>
+                  <QuietBtn
+                    type="button"
+                    onClick={onRefreshPivot}
+                    disabled={!pivotSourceSheet}
+                  >
                     <PlatformIcon icon={RefreshCw} size={12} /> Refresh
                   </QuietBtn>
                 </PivotHeadRow>
+
+                {!pivotSourceSheet ? (
+                  <Callout role="status" $tone="error">
+                    <strong>Source sheet was deleted.</strong> Values are frozen
+                    at the last refresh and fields can no longer be changed.
+                    {onDetachPivot
+                      ? ' Detach to keep them as a regular, editable sheet.'
+                      : ' Delete this pivot sheet or rebuild it from a new range.'}
+                  </Callout>
+                ) : pivotStale ? (
+                  <Callout role="status" $tone="warn">
+                    <strong>Source changed since the last refresh.</strong>{' '}
+                    Totals may be out of date — press Refresh
+                    {pivotDef.autoRefresh === false
+                      ? ', or turn Live Sync on to keep them current.'
+                      : '.'}
+                  </Callout>
+                ) : null}
+
+                <Row>
+                  <QuietBtn
+                    type="button"
+                    aria-pressed={pivotDef.autoRefresh !== false}
+                    onClick={() =>
+                      onUpdatePivotDefinition({
+                        ...pivotDef,
+                        autoRefresh: pivotDef.autoRefresh === false ? true : false,
+                      })
+                    }
+                  >
+                    <PlatformIcon
+                      icon={pivotDef.autoRefresh !== false ? Radio : Pause}
+                      size={12}
+                    />
+                    {pivotDef.autoRefresh !== false ? 'Live Sync On' : 'Live Sync Paused'}
+                  </QuietBtn>
+                  {onDetachPivot && (
+                    <QuietBtn type="button" onClick={onDetachPivot}>
+                      <PlatformIcon icon={Unlink} size={12} /> Detach
+                    </QuietBtn>
+                  )}
+                </Row>
+
+                <SubHead>Slicers (filter chips)</SubHead>
+                <ChipGrid>
+                  {pivotFields.map(f => {
+                    const active = resolvedSlicerCols.includes(f.columnIndex)
+                    return (
+                      <Chip
+                        key={`s-${f.columnIndex}`}
+                        type="button"
+                        $active={active}
+                        onClick={() =>
+                          onUpdatePivotDefinition(
+                            togglePivotSlicerField(
+                              pivotDef,
+                              f.columnIndex,
+                              resolvedSlicerCols,
+                            ),
+                          )
+                        }
+                      >
+                        {f.label}
+                      </Chip>
+                    )
+                  })}
+                </ChipGrid>
 
                 <SubHead>Rows (group by)</SubHead>
                 <ChipGrid>
@@ -671,6 +774,24 @@ export function InspectorRail({
                 )}
               </>
             )}
+          </Section>
+        )}
+
+        {tab === 'advisor' && (
+          <Section>
+            <SectionHead>Formula & Cleanup Advisor</SectionHead>
+            <FormulaCleanupAdvisor
+              sheet={activeSheet}
+              workbook={document.workbook}
+              selectedCell={selectedCell}
+              appliedProposals={appliedProposals ?? []}
+              onApplyProposal={
+                onApplyProposal ??
+                (() => ({ appliedCount: 0, skippedLockedCells: [] }))
+              }
+              onRevertProposal={onRevertProposal ?? (() => {})}
+              onJumpToCell={onJumpToCell}
+            />
           </Section>
         )}
 
@@ -876,124 +997,234 @@ export function InspectorRail({
   )
 }
 
+/** 44px targets at phone widths and on touch screens; desktop keeps its dense desk sizes. */
+const touch = '@media (max-width: 768px), (pointer: coarse)'
+
+const focusRing = css`
+  &:focus-visible {
+    outline: 2px solid var(--p-text, var(--sheets-accent));
+    outline-offset: -2px;
+  }
+`
+
 const Rail = styled.aside`
-  width: 316px;
-  flex: 0 0 316px;
+  box-sizing: border-box;
+  width: min(316px, 100%);
+  flex: 0 0 min(316px, 100%);
+  min-width: 0;
   display: flex;
   flex-direction: column;
   min-height: 0;
-  border-left: 1px solid var(--pure-chrome-line);
-  background: var(--pure-chrome-surface);
+  border-left: 1px solid var(--n-line, var(--pure-chrome-line));
+  background: var(--n-sheet, var(--pure-chrome-surface));
+  color: var(--n-ink, var(--sheets-ink));
+  overflow-x: hidden;
 `
 
 const RailHeader = styled.div`
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: space-between;
   gap: 4px;
-  padding: 6px 8px;
-  border-bottom: 1px solid var(--pure-chrome-line);
+  min-width: 0;
+  padding: 0 4px 0 0;
+  border-bottom: 1px solid var(--n-line, var(--pure-chrome-line));
   background: var(--n-panel, var(--pure-chrome-bar));
 `
 
 const TabStrip = styled.div`
   display: flex;
-  gap: 2px;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
 `
 
+/**
+ * Same weight, padding and border on and off, so nothing shifts sideways when the selection moves; on is the shared
+ * selected ground plus a 2px square edge along the bottom.
+ */
 const TabBtn = styled.button<{ $active?: boolean }>`
-  height: 24px;
-  padding: 0 7px;
+  flex: none;
+  box-sizing: border-box;
+  height: 34px;
+  padding: 0 8px;
   border: 0;
+  border-radius: 0;
   background: ${({ $active }) =>
-    $active ? 'var(--p-chosen, var(--pure-chrome-selection))' : 'transparent'};
+    $active ? 'var(--p-chosen, var(--n-selected))' : 'transparent'};
   box-shadow: ${({ $active }) =>
-    $active ? 'var(--p-chosen-edge, none)' : 'none'};
+    $active
+      ? 'inset 0 -2px 0 var(--p-text, var(--sheets-accent))'
+      : 'inset 0 -2px 0 transparent'};
   color: ${({ $active }) =>
-    $active ? 'var(--sheets-ink)' : 'var(--pure-chrome-soft)'};
+    $active ? 'var(--n-ink, var(--sheets-ink))' : 'var(--n-soft, var(--pure-chrome-soft))'};
   font-size: 11.5px;
-  font-weight: ${({ $active }) => ($active ? 700 : 500)};
+  font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
+
+  &:hover {
+    background: ${({ $active }) =>
+      $active ? 'var(--p-chosen, var(--n-selected))' : 'var(--n-hover, var(--pure-chrome-hover))'};
+    color: var(--n-ink, var(--sheets-ink));
+  }
+  ${focusRing}
+  ${touch} {
+    min-height: 44px;
+    min-width: 44px;
+  }
 `
 
 const CloseBtn = styled.button`
   display: inline-grid;
+  flex: none;
+  align-self: center;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border: 0;
+  border-radius: 0;
   background: transparent;
-  color: var(--pure-chrome-soft);
+  color: var(--n-soft, var(--pure-chrome-soft));
   cursor: pointer;
+  &:hover {
+    background: var(--n-hover, var(--pure-chrome-hover));
+    color: var(--n-ink, var(--sheets-ink));
+  }
+  ${focusRing}
+  ${touch} {
+    width: 44px;
+    height: 44px;
+  }
 `
 
 const RailBody = styled.div`
   flex: 1 1 auto;
+  min-width: 0;
+  overflow-x: hidden;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 10px;
 `
 
 const Section = styled.div`
   display: grid;
   gap: 8px;
+  min-width: 0;
 `
 
 const SectionHead = styled.div`
   font-size: 12.5px;
   font-weight: 700;
-  color: var(--sheets-ink);
+  line-height: 1.3;
+  color: var(--n-ink, var(--sheets-ink));
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
 `
 
 const SubHead = styled.div`
   margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--n-fence, var(--pure-chrome-fence));
   font-size: 10.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
-  color: var(--pure-chrome-muted);
+  font-variant-numeric: tabular-nums;
+  color: var(--n-faint, var(--pure-chrome-muted));
 `
 
 const Note = styled.p`
   margin: 0;
   font-size: 12px;
   line-height: 1.45;
-  color: var(--pure-chrome-soft);
+  color: var(--n-soft, var(--pure-chrome-soft));
 `
 
 const Empty = styled.div`
   font-size: 12px;
-  color: var(--pure-chrome-muted);
+  line-height: 1.4;
+  color: var(--n-faint, var(--pure-chrome-muted));
+`
+
+const Callout = styled.div<{ $tone: 'warn' | 'error' }>`
+  padding: 6px 8px;
+  border: 1px solid
+    ${({ $tone }) =>
+      $tone === 'error'
+        ? 'var(--p-failed-mark, var(--platform-colors-semantic-red-border))'
+        : 'var(--b-amber, var(--platform-colors-semantic-orange-border))'};
+  border-left-width: 3px;
+  border-radius: 0;
+  background: var(--n-panel, var(--pure-chrome-well));
+  color: var(--n-soft, var(--pure-chrome-soft));
+  font-size: 11.5px;
+  line-height: 1.4;
+
+  strong {
+    color: ${({ $tone }) =>
+      $tone === 'error'
+        ? 'var(--p-failed-text, var(--platform-colors-semantic-red-text))'
+        : 'var(--p-needs-you-text, var(--platform-colors-semantic-orange-text))'};
+    font-weight: 700;
+  }
 `
 
 const ChipGrid = styled.div`
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+  min-width: 0;
 `
 
 const Chip = styled.button<{ $active?: boolean }>`
+  max-width: 100%;
   height: 24px;
   padding: 0 7px;
   border: 1px solid
-    ${({ $active }) => ($active ? 'var(--sheets-accent)' : 'var(--pure-chrome-line)')};
-  border-radius: 2px;
+    ${({ $active }) =>
+      $active ? 'var(--p-text, var(--sheets-accent))' : 'var(--n-line, var(--pure-chrome-line))'};
+  border-radius: 0;
   background: ${({ $active }) =>
-    $active ? 'var(--p-chosen, var(--pure-chrome-selection))' : 'var(--pure-chrome-surface)'};
-  color: var(--sheets-ink);
+    $active ? 'var(--p-chosen, var(--pure-chrome-selection))' : 'var(--n-sheet, var(--pure-chrome-surface))'};
+  box-shadow: ${({ $active }) => ($active ? 'var(--p-chosen-edge, none)' : 'none')};
+  color: var(--n-ink, var(--sheets-ink));
   font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   cursor: pointer;
+  &:hover {
+    background: ${({ $active }) =>
+      $active ? 'var(--p-chosen, var(--pure-chrome-selection))' : 'var(--n-hover, var(--pure-chrome-hover))'};
+  }
+  ${focusRing}
+  ${touch} {
+    min-height: 44px;
+    padding: 0 10px;
+  }
 `
 
 const TinyChip = styled(Chip)`
   height: 20px;
   padding: 0 5px;
   font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  ${touch} {
+    min-width: 44px;
+  }
 `
 
 const Row = styled.div`
   display: flex;
+  flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 `
 
 const PivotHeadRow = styled.div`
@@ -1001,63 +1232,106 @@ const PivotHeadRow = styled.div`
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+  min-width: 0;
+
+  > div {
+    min-width: 0;
+  }
 `
 
 const Input = styled.input`
+  flex: 1 1 0;
   width: 100%;
+  min-width: 0;
   box-sizing: border-box;
   height: 28px;
   padding: 0 8px;
-  border: 1px solid var(--pure-chrome-line);
+  border: 1px solid var(--n-line, var(--pure-chrome-line));
   border-radius: 2px;
-  background: var(--pure-chrome-surface);
-  color: var(--sheets-ink);
+  background: var(--n-sheet, var(--pure-chrome-surface));
+  color: var(--n-ink, var(--sheets-ink));
   font-size: 12px;
+  ${focusRing}
+  ${touch} {
+    min-height: 44px;
+  }
 `
 
 const PrimaryBtn = styled.button`
+  max-width: 100%;
   height: 28px;
   padding: 0 10px;
-  border: 1px solid var(--pure-chrome-accent);
+  border: 1px solid var(--p-text, var(--pure-chrome-accent));
   border-radius: 2px;
-  background: var(--pure-chrome-accent);
-  color: var(--pure-chrome-on-accent);
+  background: var(--p-text, var(--pure-chrome-accent));
+  color: var(--p-on-text, var(--pure-chrome-on-accent));
   font-size: 12px;
   font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
   cursor: pointer;
+  &:hover {
+    border-color: var(--p-deep, var(--pure-chrome-accent));
+    background: var(--p-deep, var(--pure-chrome-accent));
+  }
+  ${focusRing}
+  &:focus-visible {
+    outline-offset: 1px;
+  }
+  ${touch} {
+    min-height: 44px;
+  }
 `
 
 const QuietBtn = styled.button`
   display: inline-flex;
+  flex: none;
   align-items: center;
   justify-content: center;
   gap: 5px;
+  max-width: 100%;
   height: 26px;
   padding: 0 8px;
-  border: 1px solid var(--pure-chrome-line);
+  border: 1px solid var(--n-btn-line, var(--pure-chrome-line));
   border-radius: 2px;
-  background: var(--pure-chrome-surface);
-  color: var(--sheets-ink);
+  background: var(--n-sheet, var(--pure-chrome-surface));
+  color: var(--n-ink, var(--sheets-ink));
   font-size: 11.5px;
   font-weight: 600;
   cursor: pointer;
-  &:hover {
-    background: var(--pure-chrome-hover);
+  &:hover:not(:disabled) {
+    background: var(--n-hover, var(--pure-chrome-hover));
+  }
+  &[aria-pressed='true'] {
+    background: var(--n-selected, var(--pure-chrome-selection));
+  }
+  &:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  ${focusRing}
+  ${touch} {
+    min-height: 44px;
+    padding: 0 12px;
   }
 `
 
 const ItemList = styled.div`
   display: grid;
   gap: 5px;
+  min-width: 0;
 `
 
 const ItemCard = styled.div`
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+  min-width: 0;
   padding: 6px 8px;
-  border: 1px solid var(--pure-chrome-fence, var(--pure-chrome-line));
+  border: 1px solid var(--n-fence, var(--pure-chrome-line));
+  border-radius: 0;
   background: var(--n-panel, var(--pure-chrome-surface));
 `
 
@@ -1065,34 +1339,46 @@ const ItemInfo = styled.div`
   display: grid;
   gap: 2px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
 `
 
 const JumpBtn = styled.button`
   display: grid;
   gap: 2px;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   border: 0;
+  border-radius: 0;
   padding: 0;
   background: transparent;
+  color: inherit;
   text-align: left;
   cursor: pointer;
+  &:hover > :first-child {
+    color: var(--p-text, var(--sheets-accent));
+  }
+  ${focusRing}
+  ${touch} {
+    min-height: 44px;
+    align-content: center;
+  }
 `
 
 const ItemTitle = styled.div`
   font-size: 12px;
   font-weight: 600;
-  color: var(--sheets-ink);
+  color: var(--n-ink, var(--sheets-ink));
+  font-variant-numeric: tabular-nums;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 `
 
 const ItemSub = styled.div`
-  font-family: var(--sheets-mono);
+  font-family: var(--sheets-mono, monospace);
   font-size: 10.5px;
-  color: var(--pure-chrome-muted);
+  font-variant-numeric: tabular-nums;
+  color: var(--n-faint, var(--pure-chrome-muted));
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1108,31 +1394,40 @@ const AggRow = styled.div`
   display: flex;
   flex-wrap: wrap;
   gap: 2px;
+  min-width: 0;
 `
 
+/** The rule's own fill: a sheet's colours are the person's, so this one swatch shows their value as is. */
 const SwatchDot = styled.span<{ $color: string }>`
+  flex: none;
   width: 14px;
   height: 6px;
-  border: 1px solid var(--pure-chrome-line);
+  border: 1px solid var(--n-line, var(--pure-chrome-line));
   background: ${({ $color }) => $color};
 `
 
 const MiniBtn = styled.button`
   display: inline-grid;
+  flex: none;
   place-items: center;
   width: 22px;
   height: 22px;
-  border: 1px solid var(--pure-chrome-line);
+  border: 1px solid var(--n-btn-line, var(--pure-chrome-line));
   border-radius: 2px;
-  background: var(--pure-chrome-surface);
-  color: var(--pure-chrome-soft);
+  background: var(--n-sheet, var(--pure-chrome-surface));
+  color: var(--n-soft, var(--pure-chrome-soft));
   cursor: pointer;
   &:disabled {
     opacity: 0.35;
     cursor: default;
   }
   &:hover:not(:disabled) {
-    background: var(--pure-chrome-hover);
-    color: var(--sheets-ink);
+    background: var(--n-hover, var(--pure-chrome-hover));
+    color: var(--n-ink, var(--sheets-ink));
+  }
+  ${focusRing}
+  ${touch} {
+    width: 44px;
+    height: 44px;
   }
 `
