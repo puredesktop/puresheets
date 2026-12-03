@@ -320,7 +320,12 @@ export function SheetTabsBar({
         )}
       </SheetTabs>
 
-      <RightCluster>
+      {/* Desktop status line, stats and zoom: hidden on a phone (the shell's
+          mobile chrome CSS hides [data-mobile-hidden]; ≤640px hides it too). */}
+      <RightCluster
+        $compact={compact}
+        data-mobile-hidden={compact ? undefined : ''}
+      >
         {!compact && statPills.length > 0 && (
           <StatStrip aria-label="Selection statistics">
             {statPills.map(pill => (
@@ -577,6 +582,12 @@ const DeleteConfirm = styled.div`
   background: var(--pure-chrome-surface);
   white-space: nowrap;
   flex-shrink: 0;
+
+  /* Phone: the confirm's buttons are 44px targets, so the strip grows with them. */
+  @media (max-width: 640px) {
+    height: auto;
+    min-height: 44px;
+  }
 `
 
 const DeleteConfirmLabel = styled.span`
@@ -607,11 +618,15 @@ const ConfirmCancelButton = styled.button`
   cursor: pointer;
 `
 
-const RightCluster = styled.div`
+const RightCluster = styled.div<{ $compact?: boolean }>`
   display: flex;
   align-items: center;
   gap: 8px;
   min-width: 0;
+
+  @media (max-width: 640px) {
+    display: ${({ $compact }) => ($compact ? 'flex' : 'none')};
+  }
 `
 
 const StatStrip = styled.div`

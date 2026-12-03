@@ -12,6 +12,14 @@ import { useWorkbookResourceOpen } from '../hooks/useWorkbookResourceOpen'
 import { useWorkspaceDocumentBinding } from '../hooks/useWorkspaceDocumentBinding'
 import { useSheetsAgentTools } from '../hooks/useSheetsAgentTools'
 import { useCompactInRoom } from '../hooks/useCompactInRoom'
+import { usePhoneLayout } from '../hooks/usePhoneLayout'
+import { applyMobileRowEdit, contiguousCellRuns } from '../lib/mobileRows'
+import { MobileBar, type MobileView } from './MobileBar'
+import {
+  MobileCardRowEditor,
+  type MobileEditState,
+  type MobileSaveResult,
+} from './MobileCardRowEditor'
 import { AppFrame } from '@purescience/platform-bridge/components/AppFrame'
 import { useDocumentLifecycle } from '@purescience/platform-ui/bridge/react/useDocumentLifecycle'
 import { useDocumentHotkeys } from '@purescience/platform-ui/bridge/react/useDocumentHotkeys'
@@ -218,6 +226,19 @@ export function PureSheetsShell({
   onResourceHandled,
 }: PureSheetsShellProps): React.ReactElement {
   const compact = useCompactInRoom()
+  // Phone-first (Phase 10): on a phone, or inside PureMobile (?embed=mobile),
+  // one compact bar replaces the desktop header and ribbon. Held-in-room
+  // compact wins: it already shows only the grid.
+  const phone = usePhoneLayout()
+  const mobileChrome = phone.mobileChrome && !compact
+  const [mobileViewChoice, setMobileViewChoice] = useState<MobileView | null>(null)
+  const mobileView: MobileView =
+    mobileViewChoice ?? (phone.phoneViewport ? 'cards' : 'grid')
+  const showMobileCards = mobileChrome && mobileView === 'cards'
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
+  // The open card editor lives here, not in the editor, so crossing the 640px
+  // breakpoint (which unmounts Cards) and back keeps an unsaved draft.
+  const [mobileEdit, setMobileEdit] = useState<MobileEditState | null>(null)
   const [document, setDocumentState] = useState<PureSheetsDocument>(() => {
     const existingSnap = initialDocument.engine.snapshot
     const hasId =
@@ -822,6 +843,95 @@ export function PureSheetsShell({
       )
     }
   }
+
+  /**
+   * The phone card editor's Save: one row of field values written back to the
+   * active sheet. Like Find/Replace, the live Univer editor takes the write
+   * first (so the canvas, formulas and undo all see it); the workbook model is
+   * the fallback when the editor is absent or refuses. Rows past the editor's
+   * current extent go through the model, which grows the sheet, then the
+   * surface is refreshed from it.
+   */
+  function commitMobileRow(
+    row: number,
+    values: Record<number, string>,
+  ): MobileSaveResult | Promise<MobileSaveResult> {
+    if (transitions.busy || workbookVersion !== transitions.version) {
+      return { error: 'The workbook is still opening — nothing was saved.' }
+    }
+    const edit = applyMobileRowEdit(activeSheet, row, values)
+    const locked = edit.locked
+    if (locked.length) {
+      setStatusMessage(
+        `${locked.join(', ')} ${locked.length === 1 ? 'is' : 'are'} protected — unlock to edit`,
+      )
+    }
+    if (!edit.changed.length) return { locked }
+    const message = `Saved row ${row + 1}`
+    // Bind the write to the sheet and workbook it was made against: if either
+    // changes while Univer is busy, the fallback must not land elsewhere.
+    const targetSheetId = activeSheet.id
+    const startActiveSheetId = documentRef.current.workbook.activeSheetId
+    const startVersion = transitions.version
+    const stillTarget = (): boolean =>
+      !transitions.busy &&
+      transitions.version === startVersion &&
+      documentRef.current.workbook.activeSheetId === startActiveSheetId &&
+      documentRef.current.workbook.sheets.some(sheet => sheet.id === targetSheetId)
+    const staleError =
+      'The sheet changed before the row finished saving — the rest was not written.'
+    const fallback = (): MobileSaveResult => {
+      if (!stillTarget()) return { locked, error: staleError }
+      try {
+        commitDocument(current => {
+          const sheet = current.workbook.sheets.find(s => s.id === targetSheetId)
+          if (!sheet) return current
+          const next = applyMobileRowEdit(sheet, row, values).sheet
+          if (next === sheet) return current
+          return cloneWithUpdatedSheet(current, recomputeSheetCharts(next, current.workbook))
+        }, message)
+      } catch (error) {
+        return {
+          locked,
+          error: error instanceof Error ? error.message : 'The row could not be saved.',
+        }
+      }
+      refreshUniverSurface()
+      return { locked }
+    }
+    const editor = univerEditorRef.current
+    const fitsEditor =
+      row < activeSheet.rowCount &&
+      edit.sheet.columnCount === activeSheet.columnCount
+    if (!editor || !fitsEditor) return fallback()
+    setStatusMessage(message)
+    // Only the changed, unlocked cells go to Univer — one write per run of
+    // adjacent changed columns — so untouched, formatted or locked cells
+    // between them are never overwritten with blanks.
+    const runs = contiguousCellRuns(edit.changed)
+    const write = (async (): Promise<MobileSaveResult> => {
+      try {
+        for (const run of runs) {
+          if (!stillTarget()) return { locked, error: staleError }
+          const applied = await editor.setRangeValues(run, sheetRangeValues(edit.sheet, run))
+          if (!applied) return fallback()
+        }
+        return { locked }
+      } catch {
+        return fallback()
+      }
+    })()
+    cellCommitRef.current = write.then(() => undefined)
+    return write
+  }
+
+  /** Cards read formula results from the live grid when it is mounted. */
+  const readCardDisplayValue = useCallback(
+    (row: number, column: number): string | undefined =>
+      univerEditorRef.current?.getCellDisplayValue?.(activeSheet.id, cellKey(row, column)) ||
+      undefined,
+    [activeSheet.id],
+  )
 
   function commitSelectedCell(value: string): void {
     if (formulaRangePickRef.current && /^=\w+\(\s*\)$/.test(value.trim())) {
@@ -3792,6 +3902,9 @@ export function PureSheetsShell({
       inert={switching || undefined}
       aria-busy={switching}
       data-compact-room={compact || undefined}
+      data-embed={phone.embedMobile ? 'mobile' : undefined}
+      data-mobile-chrome={mobileChrome || undefined}
+      data-mobile-view={mobileChrome ? mobileView : undefined}
       // One name on screen: the workbook title in the command bar (the editable
       // naming surface, and the only place to rename) already shows it, so the
       // header's switcher keeps its plain "Documents" label instead of repeating
@@ -3806,6 +3919,7 @@ export function PureSheetsShell({
       }
     >
       {compact && <style>{COMPACT_ROOM_CSS}</style>}
+      {mobileChrome && <style>{MOBILE_CHROME_CSS}</style>}
       {toast && <Toast role="status">{toast}</Toast>}
       {resourceOpen.failed && (
         <ToolTextButton type="button" onClick={resourceOpen.retry}>
@@ -3830,7 +3944,29 @@ export function PureSheetsShell({
           itemNoun="workbook"
           previewStyle="grid"
         />
-        <TopBar data-compact-hidden={compact || undefined}>
+        {mobileChrome && (
+          <MobileBar
+            title={document.metadata.title || 'Untitled'}
+            view={mobileView}
+            toolsOpen={mobileToolsOpen}
+            canUndo={undoStack.length > 0}
+            onUndo={undo}
+            onOpenDocuments={() => setSwitcherOpen(true)}
+            onToggleTools={() => setMobileToolsOpen(open => !open)}
+            onToggleView={() => {
+              setMobileToolsOpen(false)
+              setMobileViewChoice(mobileView === 'cards' ? 'grid' : 'cards')
+            }}
+          />
+        )}
+        <TopBar
+          data-compact-hidden={compact || undefined}
+          data-mobile-hidden={
+            mobileChrome && !(mobileView === 'grid' && mobileToolsOpen)
+              ? ''
+              : undefined
+          }
+        >
           <TitleBlock>
             <FileNameInput
               aria-label="Workbook title"
@@ -4128,7 +4264,18 @@ export function PureSheetsShell({
           )}
 
           <MainArea>
-            <SheetColumn>
+            {showMobileCards && (
+              <MobileCardRowEditor
+                sheet={activeSheet}
+                workbook={document.workbook}
+                disabled={switching}
+                onSaveRow={commitMobileRow}
+                displayValueReader={readCardDisplayValue}
+                editState={mobileEdit}
+                onEditStateChange={setMobileEdit}
+              />
+            )}
+            <SheetColumn data-ps-sheet-column="">
               <GridScroller
                 data-testid="univer-spreadsheet-surface"
                 {...workbookAgentRefs(filePath, document.metadata.title, activeSheet)}
@@ -4181,7 +4328,7 @@ export function PureSheetsShell({
               />
             </SheetColumn>
 
-            {inspectorOpen && !compact && (
+            {inspectorOpen && !compact && !showMobileCards && (
               <InspectorRail
                 tab={inspectorTab}
                 onSelectTab={setInspectorTab}
@@ -4247,6 +4394,7 @@ export function PureSheetsShell({
           {!compact && (
             <div
               data-testid="sheets-live-data-bar"
+              data-mobile-hidden=""
               style={{
                 display: 'flex',
                 alignItems: 'center',
@@ -4350,6 +4498,29 @@ const COMPACT_ROOM_CSS = `
   [data-compact-room] > header,
   [data-compact-room] [data-compact-hidden] {
     display: none !important;
+  }
+`
+
+// Phone / ?embed=mobile: the MobileBar is the only bar on top. AppFrame's own
+// header and the ribbon hide with CSS (kept mounted, like compact, so their
+// state and tools survive a rotate back to desktop width); the ribbon returns
+// under the Tools button in grid view. Card view has no selected cell, so its
+// formula bar hides too. The grid stays mounted under the cards at full size,
+// so Univer keeps measuring correctly and takes every card edit — but it is
+// made invisible and inert there (visibility keeps its layout box), so none of
+// its canvas can bleed through or catch a tap. The desktop status line/zoom
+// and the Live Data strip carry [data-mobile-hidden]: the phone shows only the
+// MobileBar, the cards (or grid) and the compact sheet tabs.
+const MOBILE_CHROME_CSS = `
+  [data-mobile-chrome] > header,
+  [data-mobile-chrome] [data-mobile-hidden],
+  [data-mobile-chrome][data-mobile-view='cards'] [data-ps-formula-bar] {
+    display: none !important;
+  }
+  [data-mobile-chrome][data-mobile-view='cards'] [data-ps-sheet-column] {
+    visibility: hidden !important;
+    opacity: 0 !important;
+    pointer-events: none !important;
   }
 `
 
@@ -4583,6 +4754,7 @@ const ImportWarningsDismiss = styled.button`
 `
 
 const MainArea = styled.div`
+  position: relative;
   display: flex;
   flex: 1 1 0;
   min-height: 0;

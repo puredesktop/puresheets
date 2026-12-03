@@ -200,6 +200,21 @@ export const selectedRow = css`
 `
 
 
+/** Phone rules under a root selector, so the same rules serve the ≤640px media query and the `?embed=mobile` attribute. */
+function phoneRules(root: string): string {
+  const notGrid = `:not([data-testid='univer-spreadsheet-surface'] *)`
+  return `
+    ${root}, ${root} body { max-width: 100%; overflow-x: hidden; }
+    ${root} body :is(input:not([type='checkbox'], [type='radio'], [type='range'], [type='color'], [type='file']), textarea, select)${notGrid} {
+      font-size: 16px;
+    }
+    ${root} body [data-app='sheets'] :is(button, select, [role='tab'], [data-chrome='toolbar-control'], [data-chrome='toolbar-select'])${notGrid} {
+      min-height: 44px;
+    }
+    ${root} body [data-app='sheets'] :is([data-ps-icon-button], [role='tab'])${notGrid} { min-width: 44px; }
+  `
+}
+
 export const SheetsStyles = createGlobalStyle`
   /* The page never shifts sideways when a panel's scrollbar comes and goes. */
   html { scrollbar-gutter: stable; }
@@ -324,6 +339,14 @@ export const SheetsStyles = createGlobalStyle`
       min-width: 44px;
     }
   }
+
+  /* Phone-first (≤640px, or inside PureMobile via ?embed=mobile): every field is 16px so iOS never zooms on focus, every
+     control the shell draws is a 44px target, and the page never scrolls sideways — wide content scrolls inside its own
+     strip. Univer's grid canvas keeps its own controls. */
+  @media (max-width: 640px) {
+    ${phoneRules(':root:root')}
+  }
+  ${phoneRules(":root:root[data-embed='mobile']")}
 
   /* Phone widths: the ribbon rows scroll sideways, which would clip the popovers anchored inside them, so they open as a
      sheet along the bottom of the window instead. */
