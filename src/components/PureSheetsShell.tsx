@@ -53,6 +53,7 @@ import {
   createUniverSnapshot,
   createWorkbookUnitId,
   documentFromEditorSnapshot,
+  withFreshUniverSnapshot,
   type PureSheetsUniverSnapshot,
 } from '../lib/univerAdapter'
 import { PURESHEETS_APP_SLUG } from '../constants'
@@ -154,7 +155,26 @@ import {
 } from '../lib/dataTransforms'
 import { recomputeSheetCharts } from '../lib/chartEngine'
 import { deleteNamedRange, upsertNamedRange } from '../lib/formulaCatalog'
-import { computePivotSheet, inferPivotFields, isPivotStale } from '../lib/pivotEngine'
+import {
+  clearPivotSlicer,
+  computePivotSheet,
+  computePivotSlicerGroups,
+  detachPivotSheet,
+  inferPivotFields,
+  isDedicatedPivotSheet,
+  isPivotStale,
+  recomputeDocumentPivots,
+  recomputeReactivePivotsInSheets,
+  resolvePivotCellDrillDown,
+  resolvePivotSlicerColumns,
+  selectAllPivotSlicer,
+  togglePivotSlicerValue,
+} from '../lib/pivotEngine'
+import {
+  applyWorkbookProposal,
+  revertWorkbookProposal,
+  type SheetProposal,
+} from '../lib/sheetAdvisorEngine'
 import { csvFromSheet, isDelimitedTextPath, jsonFromSheet, sheetFromCsv, workbookFromCsv } from '../lib/csv'
 import {
   base64ToBytes,
@@ -169,6 +189,7 @@ import type {
   ConditionalFormatRule,
   NamedRange,
   PivotDefinition,
+  PivotFieldRef,
   PureSheetsDocument,
   ValidationRule,
   WorkbookChart,
@@ -192,6 +213,8 @@ import { SheetTabsBar, type StatPill } from './SheetTabsBar'
 import { UniverSpreadsheetSurface } from './UniverSpreadsheetSurface'
 import { CommandPalette, type PaletteCommand } from './CommandPalette'
 import { InspectorRail, type InspectorTab } from './InspectorRail'
+import { PivotSlicerBar } from './PivotSlicerBar'
+import { PivotDrillDownDrawer } from './PivotDrillDownDrawer'
 import type { BorderPreset } from './StylePopovers'
 import { workbookAgentRefs } from '../agentRefs'
 import type {
@@ -348,6 +371,9 @@ export function PureSheetsShell({
   const [paletteOpen, setPaletteOpen] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(false)
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('rules')
+  const [appliedProposals, setAppliedProposals] = useState<SheetProposal[]>([])
+  const [drillDownDismissedKey, setDrillDownDismissedKey] = useState<string | null>(null)
+  const staleUniverPivotSheetIdsRef = useRef<Set<string>>(new Set())
   const [formatPainterStyle, setFormatPainterStyle] = useState<CellStyle | null>(null)
   const [showFormulas, setShowFormulas] = useState(false)
   const [zoom, setZoom] = useState(1)
@@ -364,7 +390,13 @@ export function PureSheetsShell({
           throw Error(
             'The workbook changed while the tool was running. Read its current context again.',
           )
-        if (commitDocument(updater)) {
+        if (
+          commitDocument(current => {
+            const updated = updater(current)
+            if (updated === current) return current
+            return syncReactivePivots(updated)
+          })
+        ) {
           refreshUniverSurface()
         }
       },
@@ -781,13 +813,41 @@ export function PureSheetsShell({
     setUniverSurfaceRevision(revision => revision + 1)
   }
 
+  function syncReactivePivots(
+    doc: PureSheetsDocument,
+    changedSheetId?: string,
+  ): PureSheetsDocument {
+    const { document: synced, updatedSheetIds } = recomputeDocumentPivots(
+      doc,
+      changedSheetId,
+    )
+    if (!updatedSheetIds.length) return doc
+    for (const id of updatedSheetIds) {
+      staleUniverPivotSheetIdsRef.current.add(id)
+    }
+    // Recompute charts AFTER pivot cells update so charts built over live pivots stay current.
+    const chartRefreshedSheets = synced.workbook.sheets.map(s =>
+      s.charts?.length ? recomputeSheetCharts(s, synced.workbook) : s,
+    )
+    return withFreshUniverSnapshot({
+      ...synced,
+      workbook: {
+        ...synced.workbook,
+        sheets: chartRefreshedSheets,
+      },
+    })
+  }
+
   function updateActiveSheet(nextSheet: WorkbookSheet, message?: string): void {
     if (transitions.busy || workbookVersion !== transitions.version) return
     commitDocument(
       current =>
-        cloneWithUpdatedSheet(
-          current,
-          recomputeSheetCharts(nextSheet, current.workbook),
+        syncReactivePivots(
+          cloneWithUpdatedSheet(
+            current,
+            recomputeSheetCharts(nextSheet, current.workbook),
+          ),
+          nextSheet.id,
         ),
       message,
     )
@@ -804,9 +864,12 @@ export function PureSheetsShell({
           sheet => sheet.id === current.workbook.activeSheetId,
         ) ?? current.workbook.sheets[0]
       const updated = updater(currentSheet)
-      return cloneWithUpdatedSheet(
-        current,
-        recomputeSheetCharts(updated, current.workbook),
+      return syncReactivePivots(
+        cloneWithUpdatedSheet(
+          current,
+          recomputeSheetCharts(updated, current.workbook),
+        ),
+        updated.id,
       )
     }, message)
   }
@@ -888,7 +951,10 @@ export function PureSheetsShell({
           if (!sheet) return current
           const next = applyMobileRowEdit(sheet, row, values).sheet
           if (next === sheet) return current
-          return cloneWithUpdatedSheet(current, recomputeSheetCharts(next, current.workbook))
+          return syncReactivePivots(
+            cloneWithUpdatedSheet(current, recomputeSheetCharts(next, current.workbook)),
+            next.id,
+          )
         }, message)
       } catch (error) {
         return {
@@ -1262,6 +1328,9 @@ export function PureSheetsShell({
     setTitleDraft(null)
     setUniverSelection(null)
     setImportWarnings(null)
+    setAppliedProposals([])
+    setDrillDownDismissedKey(null)
+    staleUniverPivotSheetIdsRef.current.clear()
     copiedBlockRef.current = null
     copiedTextRef.current = null
     formulaRangePickRef.current = null
@@ -1614,19 +1683,30 @@ export function PureSheetsShell({
   }
 
   function selectSheet(sheetId: string): void {
-    const fallback = () => {
-      setDocument(current => ({
-        ...current,
-        workbook: {
-          ...current.workbook,
-          activeSheetId: sheetId,
-        },
-      }))
+    const needsUniverSync = staleUniverPivotSheetIdsRef.current.has(sheetId)
+    const fallback = (refreshSnapshot = false) => {
+      setDocument(current => {
+        const nextDoc = {
+          ...current,
+          workbook: {
+            ...current.workbook,
+            activeSheetId: sheetId,
+          },
+        }
+        return refreshSnapshot ? withFreshUniverSnapshot(nextDoc) : nextDoc
+      })
     }
     const editor = univerEditorRef.current
-    if (!editor) {
-      fallback()
+    if (!editor || needsUniverSync) {
+      // Update the cached Univer snapshot's active sheet BEFORE reloading so
+      // the refreshed canvas mounts directly on the pivot sheet, then clear
+      // the stale marker once the snapshot holds the fresh pivot sheet.
+      fallback(needsUniverSync)
       selectCell('A1')
+      if (needsUniverSync) {
+        staleUniverPivotSheetIdsRef.current.delete(sheetId)
+        refreshUniverSurface()
+      }
       return
     }
     void editor
@@ -3162,7 +3242,33 @@ export function PureSheetsShell({
       // single action folds into one undo step rather than several (#271).
       const record = opts?.record ?? true
       setDocument(current => {
-        const next = documentFromEditorSnapshot(snapshot, current)
+        let next = documentFromEditorSnapshot(snapshot, current)
+        // Preserve model-owned refreshed pivot sheets until Univer has loaded
+        // the updated cells (prevents a stale Univer export on save or unrelated
+        // edits from overwriting freshly recomputed pivot totals).
+        if (staleUniverPivotSheetIdsRef.current.size > 0) {
+          const currentById = new Map(current.workbook.sheets.map(s => [s.id, s]))
+          next = {
+            ...next,
+            workbook: {
+              ...next.workbook,
+              sheets: next.workbook.sheets.map(s => {
+                if (!staleUniverPivotSheetIdsRef.current.has(s.id)) return s
+                const modelSheet = currentById.get(s.id)
+                if (!modelSheet || !isDedicatedPivotSheet(modelSheet.pivot)) return s
+                return {
+                  ...s,
+                  cells: modelSheet.cells,
+                  rowCount: modelSheet.rowCount,
+                  columnCount: modelSheet.columnCount,
+                  frozenRows: modelSheet.frozenRows,
+                  protection: modelSheet.protection,
+                  pivot: modelSheet.pivot,
+                }
+              }),
+            },
+          }
+        }
         // Univer fires this export for selection, copy, scroll and navigation
         // too — none of which change cell content or formatting. Content and
         // formatting live entirely in workbook.sheets (cursor/selection is
@@ -3191,15 +3297,38 @@ export function PureSheetsShell({
           setRedoStack([])
         }
         setSaveState('dirty')
-        const refreshedSheets = next.workbook.sheets.map(s =>
-          s.charts?.length ? recomputeSheetCharts(s, next.workbook) : s,
+        // Recompute reactive pivots FIRST, then refresh charts so charts built
+        // over live pivots reflect the updated pivot totals immediately.
+        const { sheets: pivotSyncedSheets, updatedSheetIds } =
+          recomputeReactivePivotsInSheets(
+            next.workbook.sheets,
+            next.workbook,
+          )
+        for (const id of updatedSheetIds) {
+          staleUniverPivotSheetIdsRef.current.add(id)
+        }
+        const pivotWorkbook = updatedSheetIds.length
+          ? { ...next.workbook, sheets: pivotSyncedSheets }
+          : next.workbook
+        const refreshedSheets = pivotWorkbook.sheets.map(s =>
+          s.charts?.length ? recomputeSheetCharts(s, pivotWorkbook) : s,
         )
         const anyChartUpdated = refreshedSheets.some(
-          (s, idx) => s !== next.workbook.sheets[idx],
+          (s, idx) => s !== pivotWorkbook.sheets[idx],
         )
-        return anyChartUpdated
-          ? { ...next, workbook: { ...next.workbook, sheets: refreshedSheets } }
-          : next
+        const finalDoc =
+          updatedSheetIds.length || anyChartUpdated
+            ? {
+                ...next,
+                workbook: {
+                  ...pivotWorkbook,
+                  sheets: refreshedSheets,
+                },
+              }
+            : next
+        return updatedSheetIds.length || staleUniverPivotSheetIdsRef.current.size > 0
+          ? withFreshUniverSnapshot(finalDoc)
+          : finalDoc
       })
     },
     [],
@@ -3625,7 +3754,7 @@ export function PureSheetsShell({
     }
     const firstCat = fields.find(f => !f.isNumeric) ?? fields[0]
     const firstNum = fields.find(f => f.isNumeric) ?? fields[fields.length - 1]
-    const def: PivotDefinition = {
+    const baseDef: PivotDefinition = {
       id: `pivot-${Date.now()}`,
       sourceSheetId: activeSheet.id,
       sourceRange: range,
@@ -3638,7 +3767,16 @@ export function PureSheetsShell({
           aggregate: firstNum.isNumeric ? 'sum' : 'count',
         },
       ],
+      autoRefresh: true,
       refreshedAt: new Date().toISOString(),
+    }
+    const def: PivotDefinition = {
+      ...baseDef,
+      slicerColumns: resolvePivotSlicerColumns(
+        activeSheet,
+        baseDef,
+        document.workbook,
+      ),
     }
     const pivotName = uniqueSheetName(`Pivot · ${activeSheet.name}`)
     const pivotSheet = computePivotSheet(
@@ -3649,7 +3787,7 @@ export function PureSheetsShell({
     )
     commitDocument(
       current => addSheetToWorkbook(current, pivotSheet),
-      `Created Pivot Table "${pivotName}"`,
+      `Created Live Pivot View "${pivotName}"`,
     )
     refreshUniverSurface()
     setInspectorTab('pivot')
@@ -3657,6 +3795,12 @@ export function PureSheetsShell({
   }
 
   function updatePivotDefinition(def: PivotDefinition): void {
+    if (!isDedicatedPivotSheet(def)) {
+      setStatusMessage(
+        'In-place pivots are updated from Analyze → Pivot table to preserve surrounding sheet cells.',
+      )
+      return
+    }
     const source = document.workbook.sheets.find(s => s.id === def.sourceSheetId)
     if (!source) {
       setStatusMessage('Pivot source sheet no longer exists')
@@ -3668,14 +3812,174 @@ export function PureSheetsShell({
       { id: activeSheet.id, name: activeSheet.name },
       document.workbook,
     )
-    updateActiveSheet(recomputed, 'Updated Pivot Table')
+    staleUniverPivotSheetIdsRef.current.delete(activeSheet.id)
+    // Merge derived cells/definition into the existing sheet so charts,
+    // tabColor, comments, and other sheet metadata survive slicer edits.
+    updateActiveSheet(
+      {
+        ...activeSheet,
+        cells: recomputed.cells,
+        rowCount: recomputed.rowCount,
+        columnCount: recomputed.columnCount,
+        frozenRows: recomputed.frozenRows,
+        protection: recomputed.protection,
+        pivot: recomputed.pivot,
+      },
+      'Updated Pivot View',
+    )
     refreshUniverSurface()
   }
 
   function refreshActivePivot(): void {
     if (!activeSheet.pivot) return
     updatePivotDefinition(activeSheet.pivot)
-    showToast('Pivot Table refreshed')
+    showToast('Pivot View refreshed')
+  }
+
+  function toggleActivePivotAutoRefresh(): void {
+    if (!activeSheet.pivot) return
+    const nextAuto = activeSheet.pivot.autoRefresh === false
+    updatePivotDefinition({
+      ...activeSheet.pivot,
+      autoRefresh: nextAuto,
+    })
+    showToast(nextAuto ? 'Live Sync enabled' : 'Live Sync paused')
+  }
+
+  function detachActivePivot(): void {
+    if (!activeSheet.pivot) return
+    const detached = detachPivotSheet(activeSheet)
+    updateActiveSheet(detached, 'Detached Pivot to static editable sheet')
+    refreshUniverSurface()
+    showToast('Detached to editable sheet')
+  }
+
+  function handleTogglePivotSlicerValue(
+    field: PivotFieldRef,
+    value: string,
+    allValues: string[],
+  ): void {
+    if (!activeSheet.pivot) return
+    const nextDef = togglePivotSlicerValue(
+      activeSheet.pivot,
+      field,
+      value,
+      allValues,
+    )
+    updatePivotDefinition(nextDef)
+  }
+
+  function handleSelectAllPivotSlicer(columnIndex: number): void {
+    if (!activeSheet.pivot) return
+    updatePivotDefinition(selectAllPivotSlicer(activeSheet.pivot, columnIndex))
+  }
+
+  function handleClearPivotSlicer(field: PivotFieldRef): void {
+    if (!activeSheet.pivot) return
+    updatePivotDefinition(clearPivotSlicer(activeSheet.pivot, field))
+  }
+
+  function applyAdvisorProposal(proposal: SheetProposal): {
+    appliedCount: number
+    skippedLockedCells: string[]
+    staleReason?: string
+  } {
+    let appliedCount = 0
+    let skippedLockedCells: string[] = []
+    let staleReason: string | undefined
+    let appliedRecord: SheetProposal | null = null
+    let targetSheetName = ''
+
+    commitDocument(current => {
+      const target = current.workbook.sheets.find(s => s.id === proposal.sheetId)
+      if (!target) {
+        staleReason =
+          'The target sheet for this proposal no longer exists. Rescan or rebuild on the active sheet.'
+        return current
+      }
+      targetSheetName = target.name
+      const res = applyWorkbookProposal(current, proposal)
+      appliedCount = res.appliedCount
+      skippedLockedCells = res.skippedLockedCells
+      staleReason = res.staleReason
+      if (res.staleReason || res.appliedCount === 0) return current
+      appliedRecord = res.appliedProposal
+      const withCharts = {
+        ...res.document,
+        workbook: {
+          ...res.document.workbook,
+          sheets: res.document.workbook.sheets.map(s =>
+            s.charts?.length
+              ? recomputeSheetCharts(s, res.document.workbook)
+              : s,
+          ),
+        },
+      }
+      return syncReactivePivots(withFreshUniverSnapshot(withCharts), target.id)
+    }, `Applied ${proposal.title}`)
+
+    if (appliedRecord && appliedCount > 0) {
+      setAppliedProposals(prev => [appliedRecord!, ...prev].slice(0, 30))
+      refreshUniverSurface()
+      showToast(`Applied: ${proposal.title}`)
+      recordLedgerOperation({
+        lane: 'user',
+        kind: 'sheet.advisor.apply',
+        summary: `Applied "${proposal.title}" on ${targetSheetName || activeSheet.name} (${appliedCount} change${appliedCount === 1 ? '' : 's'})`,
+        refs: filePath ? { path: filePath } : undefined,
+      })
+    }
+    return { appliedCount, skippedLockedCells, staleReason }
+  }
+
+  function revertAdvisorProposal(proposal: SheetProposal): {
+    revertedCount: number
+    conflictReason?: string
+  } {
+    if (!proposal.appliedSnapshot) return { revertedCount: 0 }
+    let revertedCount = 0
+    let conflictReason: string | undefined
+    let targetSheetName = ''
+
+    commitDocument(current => {
+      const target = current.workbook.sheets.find(
+        s => s.id === proposal.appliedSnapshot!.sheetId,
+      )
+      if (!target) {
+        conflictReason = 'Target sheet no longer exists.'
+        return current
+      }
+      targetSheetName = target.name
+      const res = revertWorkbookProposal(current, proposal)
+      revertedCount = res.revertedCount
+      conflictReason = res.conflictReason
+      if (res.conflictReason || res.revertedCount === 0) return current
+      const withCharts = {
+        ...res.document,
+        workbook: {
+          ...res.document.workbook,
+          sheets: res.document.workbook.sheets.map(s =>
+            s.charts?.length
+              ? recomputeSheetCharts(s, res.document.workbook)
+              : s,
+          ),
+        },
+      }
+      return syncReactivePivots(withFreshUniverSnapshot(withCharts), target.id)
+    }, `Reverted ${proposal.title}`)
+
+    if (revertedCount > 0) {
+      setAppliedProposals(prev => prev.filter(p => p.id !== proposal.id))
+      refreshUniverSurface()
+      showToast(`Reverted: ${proposal.title}`)
+      recordLedgerOperation({
+        lane: 'user',
+        kind: 'sheet.advisor.revert',
+        summary: `Reverted "${proposal.title}" on ${targetSheetName || activeSheet.name}`,
+        refs: filePath ? { path: filePath } : undefined,
+      })
+    }
+    return { revertedCount, conflictReason }
   }
 
   function moveSheet(sheetId: string, delta: -1 | 1): void {
@@ -3745,6 +4049,31 @@ export function PureSheetsShell({
   const activePivotStale = activeSheet.pivot
     ? isPivotStale(activeSheet, activePivotSource, document.workbook)
     : false
+  const activePivotSlicers = useMemo(() => {
+    if (!activeSheet.pivot || !activePivotSource) return []
+    return computePivotSlicerGroups(
+      activePivotSource,
+      activeSheet.pivot,
+      document.workbook,
+    )
+  }, [activeSheet.pivot, activePivotSource, document.workbook])
+  const activePivotDrillDown = useMemo(() => {
+    if (!activeSheet.pivot || !activePivotSource) return null
+    return resolvePivotCellDrillDown(
+      activePivotSource,
+      activeSheet,
+      selectedCell,
+      document.workbook,
+    )
+  }, [activeSheet, activePivotSource, selectedCell, document.workbook])
+  const drillDownCellIdentity = `${activeSheet.id}:${selectedCell}`
+  const showPivotDrillDown = Boolean(
+    activeSheet.pivot &&
+      !compact &&
+      !showMobileCards &&
+      activePivotDrillDown &&
+      drillDownDismissedKey !== drillDownCellIdentity,
+  )
   const selectionHasMerge = useMemo(
     () =>
       normalizedRange
@@ -3789,6 +4118,7 @@ export function PureSheetsShell({
       { id: 'print', category: 'File', label: 'Print / Export PDF', run: printActiveSheet },
       { id: 'insp-rules', category: 'Inspector', label: 'Open Conditional Formatting Rules Manager', run: () => { setInspectorTab('rules'); setInspectorOpen(true) } },
       { id: 'insp-valid', category: 'Inspector', label: 'Open Data Validation Manager', run: () => { setInspectorTab('validate'); setInspectorOpen(true) } },
+      { id: 'insp-advisor', category: 'Inspector', label: 'Open Local Formula & Cleanup Advisor', keywords: 'ollama ai formula clean dedupe dates currency', run: () => { setInspectorTab('advisor'); setInspectorOpen(true) } },
       { id: 'insp-names', category: 'Inspector', label: 'Open Named Ranges Manager', run: () => { setInspectorTab('names'); setInspectorOpen(true) } },
       { id: 'insp-audit', category: 'Inspector', label: 'Open Formula Audit (Precedents & Dependents)', run: () => { setInspectorTab('audit'); setInspectorOpen(true) } },
       { id: 'insp-log', category: 'Inspector', label: 'Open Agent Activity & Revert Log', run: () => { setInspectorTab('activity'); setInspectorOpen(true) } },
@@ -4123,6 +4453,15 @@ export function PureSheetsShell({
             onImportExport={handleImportExport}
             onToggleAgentActivity={() => setAgentActivityOpen(open => !open)}
             onToggleInspector={() => setInspectorOpen(open => !open)}
+            onOpenAdvisor={() => {
+              if (inspectorOpen && inspectorTab === 'advisor') {
+                setInspectorOpen(false)
+              } else {
+                setInspectorTab('advisor')
+                setInspectorOpen(true)
+              }
+            }}
+            advisorOpen={inspectorOpen && inspectorTab === 'advisor'}
             onOpenCommandPalette={() => setPaletteOpen(true)}
             agentLogCount={(document.workbook.agentLog ?? []).length}
           />
@@ -4141,28 +4480,33 @@ export function PureSheetsShell({
           }}
         />}
 
-        {activeSheet.pivot && (
-          <PivotBanner aria-label="Pivot table status">
-            <span>
-              <strong>Pivot Table</strong> from{' '}
-              {activePivotSource?.name ?? 'deleted sheet'}!{activeSheet.pivot.sourceRange}
-              {activePivotStale ? ' · Source changed — refresh to update' : ''}
-            </span>
-            <PivotBannerActions>
-              <ImportWarningsDismiss type="button" onClick={refreshActivePivot}>
-                Refresh
-              </ImportWarningsDismiss>
-              <ImportWarningsDismiss
-                type="button"
-                onClick={() => {
-                  setInspectorTab('pivot')
-                  setInspectorOpen(true)
-                }}
-              >
-                Configure
-              </ImportWarningsDismiss>
-            </PivotBannerActions>
-          </PivotBanner>
+        {activeSheet.pivot &&
+          isDedicatedPivotSheet(activeSheet.pivot) &&
+          !compact &&
+          !showMobileCards && (
+          <PivotSlicerBar
+            pivot={activeSheet.pivot}
+            sourceSheetName={activePivotSource?.name}
+            stale={activePivotStale}
+            slicers={activePivotSlicers}
+            selectedDrillDown={activePivotDrillDown}
+            drillDownOpen={showPivotDrillDown}
+            onToggleAutoRefresh={toggleActivePivotAutoRefresh}
+            onRefresh={refreshActivePivot}
+            onDetach={detachActivePivot}
+            onConfigure={() => {
+              setInspectorTab('pivot')
+              setInspectorOpen(true)
+            }}
+            onToggleSlicerValue={handleTogglePivotSlicerValue}
+            onSelectAllSlicer={handleSelectAllPivotSlicer}
+            onClearSlicer={handleClearPivotSlicer}
+            onOpenDrillDown={() => {
+              setDrillDownDismissedKey(prev =>
+                prev === drillDownCellIdentity ? null : drillDownCellIdentity,
+              )
+            }}
+          />
         )}
 
         {importWarnings && importWarnings.length > 0 && (
@@ -4320,6 +4664,17 @@ export function PureSheetsShell({
                 )}
               </GridScroller>
 
+              {showPivotDrillDown && activePivotDrillDown && (
+                <PivotDrillDownDrawer
+                  result={activePivotDrillDown}
+                  onJumpToSourceRow={(sheetId, rowRange) => {
+                    jumpToCell(sheetId, rowRange)
+                    showToast(`Jumped to ${activePivotDrillDown.sourceSheetName}!${rowRange}`)
+                  }}
+                  onClose={() => setDrillDownDismissedKey(drillDownCellIdentity)}
+                />
+              )}
+
               <ChartPanel
                 hiddenInRoom={compact}
                 charts={activeSheet.charts ?? []}
@@ -4352,6 +4707,10 @@ export function PureSheetsShell({
                 onCreatePivotFromSelection={createPivotFromSelection}
                 onUpdatePivotDefinition={updatePivotDefinition}
                 onRefreshPivot={refreshActivePivot}
+                onDetachPivot={detachActivePivot}
+                appliedProposals={appliedProposals}
+                onApplyProposal={applyAdvisorProposal}
+                onRevertProposal={revertAdvisorProposal}
                 onRevertAgentEntry={revertAgentEntry}
               />
             )}
@@ -4691,23 +5050,6 @@ const ImportWarningsList = styled.ul`
   > li {
     margin: 1px 0;
   }
-`
-
-const PivotBanner = styled.div`
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 6px var(--pure-chrome-inset);
-  border-bottom: 1px solid var(--pure-chrome-line);
-  background: var(--n-panel, var(--pure-chrome-well));
-  color: var(--sheets-ink);
-  font-size: 12px;
-`
-
-const PivotBannerActions = styled.div`
-  display: inline-flex;
-  gap: 6px;
 `
 
 const FormulasStrip = styled.div`
