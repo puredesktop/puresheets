@@ -1,59 +1,122 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import styled from 'styled-components'
-import { ChevronLeft, Plus, Search, X } from 'lucide-react'
+import { ChevronLeft, Lock, Plus, Search, X } from 'lucide-react'
 import { PlatformIcon } from '@purescience/platform-ui/components/chrome/PlatformIcon'
 import type { WorkbookSheet } from '../types'
-import type { FormulaWorkbook } from '../lib/workbookModel'
+import { cellKey, isCellLocked, type FormulaWorkbook } from '../lib/workbookModel'
 import {
+  dirtyMobileValues,
   filterMobileRows,
+  mobileRowCell,
+  mobileRowDraft,
   previewMobileRow,
   readMobileTable,
+  type MobileDisplayValueReader,
   type MobileField,
 } from '../lib/mobileRows'
 import { quiet, primaryLook } from '../ui/styles'
 
-type Editing =
+export type MobileEditing =
   | { mode: 'row'; row: number }
   | { mode: 'new'; row: number }
   | { mode: 'header'; row: 0 }
+
+/**
+ * An open card editor. Plain data so the shell can hold it: the editor
+ * unmounts when the viewport crosses 640px, and the draft must survive that.
+ */
+export interface MobileEditState {
+  /** The sheet the row belongs to; a different active sheet closes the editor. */
+  sheetId: string
+  editing: MobileEditing
+  /** What the person has typed, column → stored text. */
+  draft: Record<number, string>
+  /** The stored text when the editor opened; Save sends only columns that differ. */
+  initial: Record<number, string>
+  /** Why the last Save did not fully land (locked cells, a failed write). */
+  notice?: string
+  saving?: boolean
+}
+
+/** What a Save achieved. Omit (or return nothing) when every change landed. */
+export interface MobileSaveResult {
+  /** Cells the sheet protects, left unchanged. */
+  locked?: string[]
+  /** Why nothing (or not everything) was written. */
+  error?: string
+}
+
+type EditStateSetter = React.Dispatch<React.SetStateAction<MobileEditState | null>>
 
 export interface MobileCardRowEditorProps {
   sheet: WorkbookSheet
   workbook?: FormulaWorkbook
   /**
    * Write one row back to the sheet. `values` maps column index → stored text
-   * (a leading `=` is a formula). Only called when something changed.
+   * (a leading `=` is a formula) and holds only the columns the person
+   * changed. Only called when something changed. Return a result (or a
+   * promise of one) to report protected cells or a failure: the editor then
+   * stays open and shows why.
    */
-  onSaveRow: (row: number, values: Record<number, string>) => void
+  onSaveRow: (
+    row: number,
+    values: Record<number, string>,
+  ) => MobileSaveResult | void | Promise<MobileSaveResult | void>
+  /** Optional: what the live grid shows for a formula cell on this sheet. */
+  displayValueReader?: MobileDisplayValueReader
+  /** Optional controlled edit state (lift it so a remount keeps the draft). */
+  editState?: MobileEditState | null
+  onEditStateChange?: EditStateSetter
   /** Optional: disables editing (a workbook load or switch is under way). */
   disabled?: boolean
 }
 
+function lockedNotice(locked: string[]): string {
+  const list = locked.join(', ')
+  return locked.length === 1
+    ? `${list} is protected — unlock the range to edit it.`
+    : `${list} are protected — unlock the range to edit them.`
+}
+
 /**
  * The phone view of a sheet: row 0 is the header, each row under it a card.
- * Tap a card to edit every field in a slide-over; Save writes the row back to
- * the active sheet through `onSaveRow` (the shell routes that through Univer).
+ * Tap a card to edit every field in a slide-over; Save writes the changed
+ * fields back to the active sheet through `onSaveRow` (the shell routes that
+ * through Univer).
  */
 export function MobileCardRowEditor({
   sheet,
   workbook,
   onSaveRow,
+  displayValueReader,
+  editState,
+  onEditStateChange,
   disabled = false,
 }: MobileCardRowEditorProps): React.ReactElement {
-  const table = useMemo(() => readMobileTable(sheet, workbook), [sheet, workbook])
+  const table = useMemo(
+    () => readMobileTable(sheet, workbook, { displayValueReader }),
+    [sheet, workbook, displayValueReader],
+  )
   const [query, setQuery] = useState('')
-  const [editing, setEditing] = useState<Editing | null>(null)
-  const [draft, setDraft] = useState<Record<number, string>>({})
+  const [ownState, setOwnState] = useState<MobileEditState | null>(null)
+  const state = onEditStateChange ? editState ?? null : ownState
+  const setState: EditStateSetter = onEditStateChange ?? setOwnState
+  // An edit opened on another sheet is not shown here: its row belongs there.
+  const open = state && state.sheetId === sheet.id ? state : null
+  const editing = open?.editing ?? null
+  const draft = open?.draft ?? {}
   const visibleRows = useMemo(() => filterMobileRows(table.rows, query), [table.rows, query])
   const titleId = useId()
   const firstFieldRef = useRef<HTMLInputElement | null>(null)
 
-  // A sheet switch closes an open editor: its row belongs to the old sheet.
+  // A sheet switch closes an open editor and clears the search.
   useEffect(() => {
-    setEditing(null)
     setQuery('')
   }, [sheet.id])
+  useEffect(() => {
+    if (state && state.sheetId !== sheet.id) setState(null)
+  }, [sheet.id, state, setState])
 
   useEffect(() => {
     if (editing) firstFieldRef.current?.focus({ preventScroll: true })
@@ -62,34 +125,100 @@ export function MobileCardRowEditor({
   const fields: MobileField[] = table.fields
   const editingRow =
     editing?.mode === 'row' ? table.rows.find(entry => entry.row === editing.row) : undefined
+  const lockedColumns = useMemo(() => {
+    const locked = new Set<number>()
+    if (!editing) return locked
+    for (const f of fields) if (isCellLocked(sheet, cellKey(editing.row, f.column))) locked.add(f.column)
+    return locked
+  }, [editing, fields, sheet])
+
+  function begin(next: MobileEditing, values: Record<number, string>): void {
+    setState({ sheetId: sheet.id, editing: next, draft: { ...values }, initial: values })
+  }
 
   function openRow(row: number): void {
-    const entry = table.rows.find(r => r.row === row)
-    const next: Record<number, string> = {}
-    for (const f of fields) next[f.column] = entry?.cells.find(c => c.column === f.column)?.raw ?? ''
-    setDraft(next)
-    setEditing({ mode: 'row', row })
+    begin({ mode: 'row', row }, mobileRowDraft(table.rows.find(r => r.row === row), fields))
   }
 
   function openNew(): void {
-    const next: Record<number, string> = {}
-    for (const f of fields) next[f.column] = ''
-    setDraft(next)
-    setEditing(table.hasHeader ? { mode: 'new', row: table.appendRow } : { mode: 'header', row: 0 })
+    begin(
+      table.hasHeader ? { mode: 'new', row: table.appendRow } : { mode: 'header', row: 0 },
+      mobileRowDraft(undefined, fields),
+    )
   }
 
   function cancel(): void {
-    setEditing(null)
-    setDraft({})
+    setState(null)
+  }
+
+  function setField(column: number, value: string): void {
+    setState(current =>
+      current ? { ...current, draft: { ...current.draft, [column]: value }, notice: undefined } : current,
+    )
   }
 
   function save(): void {
-    if (!editing) return
-    const original: Record<number, string> = {}
-    for (const f of fields) original[f.column] = editingRow?.cells.find(c => c.column === f.column)?.raw ?? ''
-    const changed = fields.some(f => (draft[f.column] ?? '') !== original[f.column])
-    if (changed) onSaveRow(editing.row, { ...draft })
-    cancel()
+    if (!open || open.saving) return
+    const target = open
+    const dirty = dirtyMobileValues(target.draft, target.initial)
+    if (!Object.keys(dirty).length) {
+      cancel()
+      return
+    }
+    const isTarget = (current: MobileEditState | null): current is MobileEditState =>
+      Boolean(
+        current &&
+          current.sheetId === target.sheetId &&
+          current.editing.mode === target.editing.mode &&
+          current.editing.row === target.editing.row,
+      )
+    const failed = (error: unknown): MobileSaveResult => ({
+      error: error instanceof Error && error.message ? error.message : 'The row could not be saved.',
+    })
+    let outcome: ReturnType<MobileCardRowEditorProps['onSaveRow']>
+    try {
+      outcome = onSaveRow(target.editing.row, dirty)
+    } catch (error) {
+      outcome = failed(error)
+    }
+    if (outcome && typeof (outcome as Promise<unknown>).then === 'function') {
+      setState(current => (isTarget(current) ? { ...current, saving: true, notice: undefined } : current))
+      ;(outcome as Promise<MobileSaveResult | void>).then(finish, error => finish(failed(error)))
+    } else {
+      finish(outcome as MobileSaveResult | void)
+    }
+
+    function finish(result: MobileSaveResult | void): void {
+      const locked = result?.locked ?? []
+      const failure = result?.error
+      if (!locked.length && !failure) {
+        setState(current => (isTarget(current) ? null : current))
+        return
+      }
+      // Keep the editor open and say why. Columns that did land are no longer
+      // dirty, so a retry sends only what is still outstanding.
+      const lockedKeys = new Set(locked)
+      setState(current => {
+        if (!isTarget(current)) return current
+        const initial = { ...current.initial }
+        if (!failure) {
+          for (const [key, value] of Object.entries(dirty)) {
+            const column = Number(key)
+            if (!lockedKeys.has(cellKey(target.editing.row, column))) initial[column] = value
+          }
+        }
+        const notice = [failure, locked.length ? lockedNotice(locked) : '']
+          .filter(Boolean)
+          .join(' ')
+        const savedOthers = !failure && Object.keys(dirty).length > locked.length
+        return {
+          ...current,
+          initial,
+          saving: false,
+          notice: savedOthers ? `${notice} Your other changes were saved.` : notice,
+        }
+      })
+    }
   }
 
   const editorTitle =
@@ -197,30 +326,58 @@ export function MobileCardRowEditor({
               save()
             }}
           >
+            {open?.notice && (
+              <Notice role="alert" data-testid="mobile-row-notice">
+                <PlatformIcon icon={Lock} size={14} />
+                <span>{open.notice}</span>
+              </Notice>
+            )}
+            {!open?.notice && lockedColumns.size > 0 && (
+              <Notice role="note" $quiet>
+                <PlatformIcon icon={Lock} size={14} />
+                <span>
+                  {lockedColumns.size === fields.length
+                    ? 'This row is protected — unlock the range to edit it.'
+                    : 'Locked fields are protected and can’t be edited here.'}
+                </span>
+              </Notice>
+            )}
             <Fields>
               {fields.map((f, index) => {
-                const cell = editingRow?.cells.find(c => c.column === f.column)
+                const cell = mobileRowCell(editingRow, f.column)
                 const value = draft[f.column] ?? ''
                 const showResult =
-                  cell?.kind === 'formula' && value === cell.raw && cell.display !== cell.raw
+                  cell.kind === 'formula' && value === cell.raw && cell.display !== cell.raw
                 const inputId = `${titleId}-field-${f.column}`
+                const locked = lockedColumns.has(f.column)
                 return (
                   <Field key={f.column}>
                     <FieldLabel htmlFor={inputId}>
                       <span>{editing.mode === 'header' ? `Column ${f.letter} name` : f.label}</span>
-                      <small>{f.letter}{editing.row + 1}</small>
+                      <small>
+                        {locked && (
+                          <LockedBadge data-testid={`locked-${f.column}`}>
+                            <PlatformIcon icon={Lock} size={11} />
+                            Locked
+                          </LockedBadge>
+                        )}
+                        {f.letter}{editing.row + 1}
+                      </small>
                     </FieldLabel>
                     <FieldInput
                       ref={index === 0 ? firstFieldRef : undefined}
                       id={inputId}
                       name={`col-${f.column}`}
                       value={value}
+                      readOnly={locked}
+                      aria-readonly={locked || undefined}
                       $formula={value.trim().startsWith('=')}
+                      $locked={locked}
                       autoComplete="off"
                       enterKeyHint={index === fields.length - 1 ? 'done' : 'next'}
                       onChange={event => {
-                        const next = event.currentTarget.value
-                        setDraft(current => ({ ...current, [f.column]: next }))
+                        if (locked) return
+                        setField(f.column, event.currentTarget.value)
                       }}
                     />
                     {showResult && (
@@ -234,8 +391,8 @@ export function MobileCardRowEditor({
               <CancelButton type="button" onClick={cancel}>
                 Cancel
               </CancelButton>
-              <SaveButton type="submit" disabled={disabled}>
-                Save
+              <SaveButton type="submit" disabled={disabled || Boolean(open?.saving)}>
+                {open?.saving ? 'Saving…' : 'Save'}
               </SaveButton>
             </EditorActions>
           </EditorForm>
@@ -548,7 +705,7 @@ const FieldLabel = styled.label`
   }
 `
 
-const FieldInput = styled.input<{ $formula?: boolean }>`
+const FieldInput = styled.input<{ $formula?: boolean; $locked?: boolean }>`
   box-sizing: border-box;
   width: 100%;
   min-width: 0;
@@ -556,13 +713,45 @@ const FieldInput = styled.input<{ $formula?: boolean }>`
   padding: 10px 12px;
   border: 1px solid var(--n-btn-line, var(--pure-chrome-line));
   border-radius: 3px;
-  background: var(--n-sheet, var(--pure-chrome-surface));
-  color: var(--n-ink, var(--sheets-ink));
+  background: ${({ $locked }) =>
+    $locked ? 'var(--n-panel, var(--pure-chrome-well))' : 'var(--n-sheet, var(--pure-chrome-surface))'};
+  color: ${({ $locked }) =>
+    $locked ? 'var(--n-soft, var(--pure-chrome-soft))' : 'var(--n-ink, var(--sheets-ink))'};
   font-family: ${({ $formula }) =>
     $formula ? 'var(--sheets-mono, var(--platform-typography-font-family-mono))' : 'inherit'};
   font-size: 16px;
+  cursor: ${({ $locked }) => ($locked ? 'default' : 'text')};
 
   &:focus { outline: 2px solid var(--p-text, var(--sheets-accent)); outline-offset: -1px; }
+`
+
+const LockedBadge = styled.span`
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-right: 6px;
+  color: var(--n-soft, var(--pure-chrome-soft));
+  font-family: var(--platform-typography-font-family, inherit);
+  font-size: 11px;
+  font-weight: 600;
+`
+
+const Notice = styled.div<{ $quiet?: boolean }>`
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  flex: none;
+  margin: 12px 12px 0;
+  padding: 10px 12px;
+  border: 1px solid var(--n-line, var(--pure-chrome-line));
+  border-radius: 3px;
+  background: var(--n-panel, var(--pure-chrome-well));
+  color: ${({ $quiet }) =>
+    $quiet ? 'var(--n-soft, var(--pure-chrome-soft))' : 'var(--n-ink, var(--sheets-ink))'};
+  font-size: 14px;
+  line-height: 1.4;
+
+  > svg { flex: none; margin-top: 2px; }
 `
 
 const FormulaResult = styled.span`

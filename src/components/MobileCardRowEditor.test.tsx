@@ -1,10 +1,11 @@
 // @vitest-environment happy-dom
 import { act } from 'react'
+import type React from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createBlankSheet, upsertCell } from '../lib/workbookModel'
+import { createBlankSheet, lockRange, upsertCell } from '../lib/workbookModel'
 import type { WorkbookSheet } from '../types'
-import { MobileCardRowEditor } from './MobileCardRowEditor'
+import { MobileCardRowEditor, type MobileEditState } from './MobileCardRowEditor'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -100,8 +101,18 @@ describe('MobileCardRowEditor', () => {
     click(cards(container)[1])
     type(field(container, 2), '4.5')
     click(button(container, 'Save'))
-    expect(onSaveRow).toHaveBeenCalledWith(2, { 0: 'Paper', 1: '10', 2: '4.5', 3: '' })
+    expect(onSaveRow).toHaveBeenCalledWith(2, { 2: '4.5' })
     expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('saves only dirty columns, so a live edit to another column of the open row survives', () => {
+    const { container, onSaveRow, rerender } = mount(budget())
+    click(cards(container)[0])
+    // An agent rewrites A2 while the card is open.
+    rerender(upsertCell(budget(), 'A2', 'Markers'))
+    type(field(container, 1), '9')
+    click(button(container, 'Save'))
+    expect(onSaveRow).toHaveBeenCalledWith(1, { 1: '9' })
   })
 
   it('cancel discards edits and never writes', () => {
@@ -127,7 +138,7 @@ describe('MobileCardRowEditor', () => {
     type(field(container, 0), 'Tape')
     type(field(container, 1), '2')
     click(button(container, 'Save'))
-    expect(onSaveRow).toHaveBeenCalledWith(3, { 0: 'Tape', 1: '2', 2: '', 3: '' })
+    expect(onSaveRow).toHaveBeenCalledWith(3, { 0: 'Tape', 1: '2' })
   })
 
   it('an empty sheet offers a header row first', () => {
@@ -137,7 +148,7 @@ describe('MobileCardRowEditor', () => {
     expect(container.querySelector('[role="dialog"]')?.textContent).toContain('New header row')
     type(field(container, 0), 'Name')
     click(button(container, 'Save'))
-    expect(onSaveRow).toHaveBeenCalledWith(0, { 0: 'Name', 1: '', 2: '' })
+    expect(onSaveRow).toHaveBeenCalledWith(0, { 0: 'Name' })
   })
 
   it('a header-only sheet says there are no rows yet', () => {
@@ -155,6 +166,86 @@ describe('MobileCardRowEditor', () => {
     rerender(sheetFrom({ A1: 'Other', A2: 'row' }, 's2'))
     expect(container.querySelector('[role="dialog"]')).toBeNull()
     expect(cards(container).map(b => b.dataset.row)).toEqual(['1'])
+  })
+
+  it('marks locked fields read-only with a Locked badge and a protection note', () => {
+    const { container } = mount(lockRange(budget(), 'B2:B2'))
+    click(cards(container)[0])
+    expect(field(container, 1).readOnly).toBe(true)
+    expect(field(container, 0).readOnly).toBe(false)
+    expect(container.querySelector('[data-testid="locked-1"]')?.textContent).toContain('Locked')
+    expect(container.querySelector('[role="note"]')?.textContent).toContain('protected')
+  })
+
+  it('keeps the editor open with an inline notice when Save hits locked cells', async () => {
+    const onSaveRow = vi.fn(() => ({ locked: ['B2'] }))
+    const { container } = mount(budget(), onSaveRow)
+    click(cards(container)[0])
+    type(field(container, 0), 'Pencils')
+    type(field(container, 1), '9')
+    await act(async () => {
+      button(container, 'Save')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    const notice = container.querySelector('[data-testid="mobile-row-notice"]')?.textContent ?? ''
+    expect(notice).toContain('B2 is protected')
+    expect(notice).toContain('other changes were saved')
+    // A retry sends only what is still outstanding (B2), not the saved A2.
+    await act(async () => {
+      button(container, 'Save')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(onSaveRow).toHaveBeenLastCalledWith(1, { 1: '9' })
+  })
+
+  it('keeps the editor open and shows the reason when an async save fails', async () => {
+    const onSaveRow = vi.fn(async () => ({ error: 'The sheet changed before the row finished saving.' }))
+    const { container } = mount(budget(), onSaveRow)
+    click(cards(container)[0])
+    type(field(container, 1), '9')
+    await act(async () => {
+      button(container, 'Save')!.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain('sheet changed')
+    expect(field(container, 1).value).toBe('9')
+  })
+
+  it('a lifted edit state survives unmount and remount (crossing the 640px breakpoint)', () => {
+    let state: MobileEditState | null = null
+    const setState = (next: React.SetStateAction<MobileEditState | null>): void => {
+      state = typeof next === 'function' ? next(state) : next
+      render()
+    }
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    roots.push(root)
+    let shown = true
+    const render = (): void =>
+      act(() =>
+        root.render(
+          shown ? (
+            <MobileCardRowEditor
+              sheet={budget()}
+              onSaveRow={vi.fn()}
+              editState={state}
+              onEditStateChange={setState}
+            />
+          ) : (
+            <div />
+          ),
+        ),
+      )
+    render()
+    click(cards(container)[0])
+    type(field(container, 0), 'Unsaved')
+    shown = false
+    render()
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    shown = true
+    render()
+    expect(container.querySelector('[role="dialog"]')).not.toBeNull()
+    expect(field(container, 0).value).toBe('Unsaved')
   })
 
   it('Escape closes the editor', () => {

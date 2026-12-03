@@ -13,9 +13,13 @@ import { useWorkspaceDocumentBinding } from '../hooks/useWorkspaceDocumentBindin
 import { useSheetsAgentTools } from '../hooks/useSheetsAgentTools'
 import { useCompactInRoom } from '../hooks/useCompactInRoom'
 import { usePhoneLayout } from '../hooks/usePhoneLayout'
-import { applyMobileRowEdit } from '../lib/mobileRows'
+import { applyMobileRowEdit, contiguousCellRuns } from '../lib/mobileRows'
 import { MobileBar, type MobileView } from './MobileBar'
-import { MobileCardRowEditor } from './MobileCardRowEditor'
+import {
+  MobileCardRowEditor,
+  type MobileEditState,
+  type MobileSaveResult,
+} from './MobileCardRowEditor'
 import { AppFrame } from '@purescience/platform-bridge/components/AppFrame'
 import { useDocumentLifecycle } from '@purescience/platform-ui/bridge/react/useDocumentLifecycle'
 import { useDocumentHotkeys } from '@purescience/platform-ui/bridge/react/useDocumentHotkeys'
@@ -232,6 +236,9 @@ export function PureSheetsShell({
     mobileViewChoice ?? (phone.phoneViewport ? 'cards' : 'grid')
   const showMobileCards = mobileChrome && mobileView === 'cards'
   const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
+  // The open card editor lives here, not in the editor, so crossing the 640px
+  // breakpoint (which unmounts Cards) and back keeps an unsaved draft.
+  const [mobileEdit, setMobileEdit] = useState<MobileEditState | null>(null)
   const [document, setDocumentState] = useState<PureSheetsDocument>(() => {
     const existingSnap = initialDocument.engine.snapshot
     const hasId =
@@ -845,39 +852,86 @@ export function PureSheetsShell({
    * current extent go through the model, which grows the sheet, then the
    * surface is refreshed from it.
    */
-  function commitMobileRow(row: number, values: Record<number, string>): void {
-    if (transitions.busy || workbookVersion !== transitions.version) return
+  function commitMobileRow(
+    row: number,
+    values: Record<number, string>,
+  ): MobileSaveResult | Promise<MobileSaveResult> {
+    if (transitions.busy || workbookVersion !== transitions.version) {
+      return { error: 'The workbook is still opening — nothing was saved.' }
+    }
     const edit = applyMobileRowEdit(activeSheet, row, values)
-    if (edit.locked.length) {
+    const locked = edit.locked
+    if (locked.length) {
       setStatusMessage(
-        `${edit.locked.join(', ')} ${edit.locked.length === 1 ? 'is' : 'are'} protected — unlock to edit`,
+        `${locked.join(', ')} ${locked.length === 1 ? 'is' : 'are'} protected — unlock to edit`,
       )
     }
-    if (!edit.changed.length) return
+    if (!edit.changed.length) return { locked }
     const message = `Saved row ${row + 1}`
-    const fallback = (): void => {
-      updateActiveSheetFromCurrent(
-        sheet => applyMobileRowEdit(sheet, row, values).sheet,
-        message,
-      )
+    // Bind the write to the sheet and workbook it was made against: if either
+    // changes while Univer is busy, the fallback must not land elsewhere.
+    const targetSheetId = activeSheet.id
+    const startActiveSheetId = documentRef.current.workbook.activeSheetId
+    const startVersion = transitions.version
+    const stillTarget = (): boolean =>
+      !transitions.busy &&
+      transitions.version === startVersion &&
+      documentRef.current.workbook.activeSheetId === startActiveSheetId &&
+      documentRef.current.workbook.sheets.some(sheet => sheet.id === targetSheetId)
+    const staleError =
+      'The sheet changed before the row finished saving — the rest was not written.'
+    const fallback = (): MobileSaveResult => {
+      if (!stillTarget()) return { locked, error: staleError }
+      try {
+        commitDocument(current => {
+          const sheet = current.workbook.sheets.find(s => s.id === targetSheetId)
+          if (!sheet) return current
+          const next = applyMobileRowEdit(sheet, row, values).sheet
+          if (next === sheet) return current
+          return cloneWithUpdatedSheet(current, recomputeSheetCharts(next, current.workbook))
+        }, message)
+      } catch (error) {
+        return {
+          locked,
+          error: error instanceof Error ? error.message : 'The row could not be saved.',
+        }
+      }
       refreshUniverSurface()
+      return { locked }
     }
     const editor = univerEditorRef.current
     const fitsEditor =
       row < activeSheet.rowCount &&
       edit.sheet.columnCount === activeSheet.columnCount
-    if (!editor || !fitsEditor) {
-      fallback()
-      return
-    }
+    if (!editor || !fitsEditor) return fallback()
     setStatusMessage(message)
-    cellCommitRef.current = editor
-      .setRangeValues(edit.range, sheetRangeValues(edit.sheet, edit.range))
-      .then(applied => {
-        if (!applied) fallback()
-      })
-      .catch(fallback)
+    // Only the changed, unlocked cells go to Univer — one write per run of
+    // adjacent changed columns — so untouched, formatted or locked cells
+    // between them are never overwritten with blanks.
+    const runs = contiguousCellRuns(edit.changed)
+    const write = (async (): Promise<MobileSaveResult> => {
+      try {
+        for (const run of runs) {
+          if (!stillTarget()) return { locked, error: staleError }
+          const applied = await editor.setRangeValues(run, sheetRangeValues(edit.sheet, run))
+          if (!applied) return fallback()
+        }
+        return { locked }
+      } catch {
+        return fallback()
+      }
+    })()
+    cellCommitRef.current = write.then(() => undefined)
+    return write
   }
+
+  /** Cards read formula results from the live grid when it is mounted. */
+  const readCardDisplayValue = useCallback(
+    (row: number, column: number): string | undefined =>
+      univerEditorRef.current?.getCellDisplayValue?.(activeSheet.id, cellKey(row, column)) ||
+      undefined,
+    [activeSheet.id],
+  )
 
   function commitSelectedCell(value: string): void {
     if (formulaRangePickRef.current && /^=\w+\(\s*\)$/.test(value.trim())) {
@@ -4216,6 +4270,9 @@ export function PureSheetsShell({
                 workbook={document.workbook}
                 disabled={switching}
                 onSaveRow={commitMobileRow}
+                displayValueReader={readCardDisplayValue}
+                editState={mobileEdit}
+                onEditStateChange={setMobileEdit}
               />
             )}
             <SheetColumn data-ps-sheet-column="">

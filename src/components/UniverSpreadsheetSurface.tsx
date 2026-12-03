@@ -1219,6 +1219,17 @@ export function UniverSpreadsheetSurface({
           }
           return exportSnapshotAfterBridgeEdit(worksheet)
         },
+        getCellDisplayValue: (sheetId, cell) => {
+          if (disposed) return undefined
+          try {
+            const worksheet =
+              univerApi.getActiveWorkbook?.()?.getSheetBySheetId?.(sheetId) ?? null
+            const value = worksheet?.getRange?.(cell)?.getDisplayValue?.()
+            return typeof value === 'string' ? value : undefined
+          } catch {
+            return undefined
+          }
+        },
       })
       readyTimeout = window.setTimeout(() => {
         readyForChanges = true

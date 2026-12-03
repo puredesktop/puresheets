@@ -58,6 +58,9 @@ export type UniverEditorBridge = {
   showColumns?: (startColumn: number, count?: number) => Promise<boolean>
   setTabColor?: (sheetId: string, color: string) => Promise<boolean>
   setCellValue: (cell: string, value: string) => Promise<boolean>
+  /** What the live grid shows for a cell (Univer's calculated, formatted
+   *  value), or `undefined` when the sheet or cell can't be read. Read-only. */
+  getCellDisplayValue?: (sheetId: string, cell: string) => string | undefined
   // True while the user is actively typing in a cell (edit box open) but has
   // not yet committed with Enter/Tab.
   isCellEditing: () => boolean
