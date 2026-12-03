@@ -171,8 +171,8 @@ import {
   togglePivotSlicerValue,
 } from '../lib/pivotEngine'
 import {
-  applySheetProposal,
-  revertSheetProposal,
+  applyWorkbookProposal,
+  revertWorkbookProposal,
   type SheetProposal,
 } from '../lib/sheetAdvisorEngine'
 import { csvFromSheet, isDelimitedTextPath, jsonFromSheet, sheetFromCsv, workbookFromCsv } from '../lib/csv'
@@ -1684,23 +1684,27 @@ export function PureSheetsShell({
 
   function selectSheet(sheetId: string): void {
     const needsUniverSync = staleUniverPivotSheetIdsRef.current.has(sheetId)
-    if (needsUniverSync) {
-      staleUniverPivotSheetIdsRef.current.delete(sheetId)
-    }
-    const fallback = () => {
-      setDocument(current => ({
-        ...current,
-        workbook: {
-          ...current.workbook,
-          activeSheetId: sheetId,
-        },
-      }))
+    const fallback = (refreshSnapshot = false) => {
+      setDocument(current => {
+        const nextDoc = {
+          ...current,
+          workbook: {
+            ...current.workbook,
+            activeSheetId: sheetId,
+          },
+        }
+        return refreshSnapshot ? withFreshUniverSnapshot(nextDoc) : nextDoc
+      })
     }
     const editor = univerEditorRef.current
     if (!editor || needsUniverSync) {
-      fallback()
+      // Update the cached Univer snapshot's active sheet BEFORE reloading so
+      // the refreshed canvas mounts directly on the pivot sheet, then clear
+      // the stale marker once the snapshot holds the fresh pivot sheet.
+      fallback(needsUniverSync)
       selectCell('A1')
       if (needsUniverSync) {
+        staleUniverPivotSheetIdsRef.current.delete(sheetId)
         refreshUniverSurface()
       }
       return
@@ -3809,7 +3813,20 @@ export function PureSheetsShell({
       document.workbook,
     )
     staleUniverPivotSheetIdsRef.current.delete(activeSheet.id)
-    updateActiveSheet(recomputed, 'Updated Pivot View')
+    // Merge derived cells/definition into the existing sheet so charts,
+    // tabColor, comments, and other sheet metadata survive slicer edits.
+    updateActiveSheet(
+      {
+        ...activeSheet,
+        cells: recomputed.cells,
+        rowCount: recomputed.rowCount,
+        columnCount: recomputed.columnCount,
+        frozenRows: recomputed.frozenRows,
+        protection: recomputed.protection,
+        pivot: recomputed.pivot,
+      },
+      'Updated Pivot View',
+    )
     refreshUniverSurface()
   }
 
@@ -3881,19 +3898,24 @@ export function PureSheetsShell({
         return current
       }
       targetSheetName = target.name
-      const res = applySheetProposal(target, proposal)
+      const res = applyWorkbookProposal(current, proposal)
       appliedCount = res.appliedCount
       skippedLockedCells = res.skippedLockedCells
       staleReason = res.staleReason
       if (res.staleReason || res.appliedCount === 0) return current
       appliedRecord = res.appliedProposal
-      return syncReactivePivots(
-        cloneWithUpdatedSheet(
-          current,
-          recomputeSheetCharts(res.sheet, current.workbook),
-        ),
-        target.id,
-      )
+      const withCharts = {
+        ...res.document,
+        workbook: {
+          ...res.document.workbook,
+          sheets: res.document.workbook.sheets.map(s =>
+            s.charts?.length
+              ? recomputeSheetCharts(s, res.document.workbook)
+              : s,
+          ),
+        },
+      }
+      return syncReactivePivots(withFreshUniverSnapshot(withCharts), target.id)
     }, `Applied ${proposal.title}`)
 
     if (appliedRecord && appliedCount > 0) {
@@ -3928,17 +3950,22 @@ export function PureSheetsShell({
         return current
       }
       targetSheetName = target.name
-      const res = revertSheetProposal(target, proposal)
+      const res = revertWorkbookProposal(current, proposal)
       revertedCount = res.revertedCount
       conflictReason = res.conflictReason
       if (res.conflictReason || res.revertedCount === 0) return current
-      return syncReactivePivots(
-        cloneWithUpdatedSheet(
-          current,
-          recomputeSheetCharts(res.sheet, current.workbook),
-        ),
-        target.id,
-      )
+      const withCharts = {
+        ...res.document,
+        workbook: {
+          ...res.document.workbook,
+          sheets: res.document.workbook.sheets.map(s =>
+            s.charts?.length
+              ? recomputeSheetCharts(s, res.document.workbook)
+              : s,
+          ),
+        },
+      }
+      return syncReactivePivots(withFreshUniverSnapshot(withCharts), target.id)
     }, `Reverted ${proposal.title}`)
 
     if (revertedCount > 0) {

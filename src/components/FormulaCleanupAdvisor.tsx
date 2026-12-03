@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type React from 'react'
 import styled, { css } from 'styled-components'
 import {
@@ -83,10 +83,21 @@ export function FormulaCleanupAdvisor({
   // Cleanup scan state
   const [scanTick, setScanTick] = useState(0)
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null)
+  const requestSeqRef = useRef(0)
 
   useEffect(() => {
     setTargetCell(selectedCell)
   }, [selectedCell])
+
+  // Clear formula preview and cancel any in-flight Ollama response when switching sheets
+  useEffect(() => {
+    requestSeqRef.current += 1
+    setFormulaProposal(null)
+    setFormulaError(null)
+    setLockedNotice(null)
+    setConflictNotice(null)
+    setBuildingFormula(false)
+  }, [sheet.id])
 
   // Auto-scan cleanup proposals deterministically (100% offline, instant)
   const cleanupProposals = useMemo(
@@ -149,6 +160,7 @@ export function FormulaCleanupAdvisor({
       }
     }
 
+    const seq = ++requestSeqRef.current
     setBuildingFormula(true)
     try {
       const next = await buildFormulaProposalWithLocalOllama(sheet, query, {
@@ -162,9 +174,11 @@ export function FormulaCleanupAdvisor({
             }
           : undefined,
       })
+      if (seq !== requestSeqRef.current) return
       setFormulaProposal(next)
       setExpandedDiffId(next.id)
     } catch (error) {
+      if (seq !== requestSeqRef.current) return
       if (error instanceof LoopbackSecurityError) {
         setEndpointError(error.message)
       } else {
@@ -173,7 +187,9 @@ export function FormulaCleanupAdvisor({
         )
       }
     } finally {
-      setBuildingFormula(false)
+      if (seq === requestSeqRef.current) {
+        setBuildingFormula(false)
+      }
     }
   }
 

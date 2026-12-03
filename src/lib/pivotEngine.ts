@@ -690,7 +690,9 @@ export function computePivotSlicerGroups(
     }))
 
     const selectedCount = options.filter(o => o.selected).length
-    const allSelected = !activeFilter || selectedCount === options.length
+    // Distinguish an absent filter from an active filter that happens to match
+    // all remaining values after a source edit, so "All" stays enabled to clear it.
+    const allSelected = !activeFilter
 
     return [
       {
@@ -926,50 +928,61 @@ export function resolvePivotCellDrillDown(
 }
 
 /**
- * Recompute all live reactive pivot sheets in a workbook whose source sheet changed
- * (or whose source signature is stale). Respects `autoRefresh === false` (paused).
- * Returns the original sheets array reference if nothing needed recomputation.
+ * Recompute all live reactive pivot sheets in a workbook whose source signature
+ * is stale (including indirect cross-sheet formula changes and chained pivots,
+ * with cycle protection). Respects `autoRefresh === false` (paused) and skips
+ * in-place Analyze/imported pivots so surrounding cells are never overwritten.
  */
 export function recomputeReactivePivotsInSheets(
   sheets: WorkbookSheet[],
   workbook: FormulaWorkbook,
-  changedSheetId?: string,
+  _changedSheetId?: string,
 ): { sheets: WorkbookSheet[]; updatedSheetIds: string[] } {
-  const byId = new Map(sheets.map(s => [s.id, s]))
-  const updatedSheetIds: string[] = []
-  let anyChanged = false
+  const updatedSet = new Set<string>()
+  let currentSheets = sheets
+  let currentWorkbook: FormulaWorkbook = workbook
+  const maxPasses = Math.max(1, Math.min(sheets.length, 16))
 
-  const nextSheets = sheets.map(sheet => {
-    const pivot = sheet.pivot
-    if (!pivot || pivot.autoRefresh === false || !isDedicatedPivotSheet(pivot)) {
-      return sheet
-    }
-    if (changedSheetId && pivot.sourceSheetId !== changedSheetId) return sheet
-    const source = byId.get(pivot.sourceSheetId)
-    if (!source || source.id === sheet.id) return sheet
-    if (!isPivotStale(sheet, source, workbook)) return sheet
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    const byId = new Map(currentSheets.map(s => [s.id, s]))
+    let passChanged = false
 
-    const recomputed = computePivotSheet(
-      source,
-      pivot,
-      { id: sheet.id, name: sheet.name },
-      workbook,
-    )
-    anyChanged = true
-    updatedSheetIds.push(sheet.id)
-    return {
-      ...sheet,
-      cells: recomputed.cells,
-      rowCount: recomputed.rowCount,
-      columnCount: recomputed.columnCount,
-      frozenRows: recomputed.frozenRows,
-      protection: recomputed.protection,
-      pivot: recomputed.pivot,
-    }
-  })
+    const nextSheets = currentSheets.map(sheet => {
+      const pivot = sheet.pivot
+      if (!pivot || pivot.autoRefresh === false || !isDedicatedPivotSheet(pivot)) {
+        return sheet
+      }
+      const source = byId.get(pivot.sourceSheetId)
+      if (!source || source.id === sheet.id) return sheet
+      if (!isPivotStale(sheet, source, currentWorkbook)) return sheet
 
+      const recomputed = computePivotSheet(
+        source,
+        pivot,
+        { id: sheet.id, name: sheet.name },
+        currentWorkbook,
+      )
+      passChanged = true
+      updatedSet.add(sheet.id)
+      return {
+        ...sheet,
+        cells: recomputed.cells,
+        rowCount: recomputed.rowCount,
+        columnCount: recomputed.columnCount,
+        frozenRows: recomputed.frozenRows,
+        protection: recomputed.protection,
+        pivot: recomputed.pivot,
+      }
+    })
+
+    if (!passChanged) break
+    currentSheets = nextSheets
+    currentWorkbook = { ...currentWorkbook, sheets: currentSheets }
+  }
+
+  const updatedSheetIds = [...updatedSet]
   return {
-    sheets: anyChanged ? nextSheets : sheets,
+    sheets: updatedSheetIds.length ? currentSheets : sheets,
     updatedSheetIds,
   }
 }
@@ -1007,14 +1020,16 @@ export function recomputeDocumentPivots(
 }
 
 /**
- * Detach a reactive pivot sheet into a regular, unlocked static sheet containing
- * its materialized cells so the user can edit values freely.
+ * Detach a reactive pivot sheet into a regular static sheet containing its
+ * materialized cells. Only clears whole-sheet protection for dedicated pivot
+ * sheets; in-place Analyze/imported pivots preserve unrelated sheet protection.
  */
 export function detachPivotSheet(sheet: WorkbookSheet): WorkbookSheet {
   if (!sheet.pivot) return sheet
+  const dedicated = isDedicatedPivotSheet(sheet.pivot)
   return {
     ...sheet,
     pivot: undefined,
-    protection: undefined,
+    ...(dedicated ? { protection: undefined } : {}),
   }
 }

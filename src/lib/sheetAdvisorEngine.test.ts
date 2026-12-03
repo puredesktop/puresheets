@@ -14,11 +14,13 @@ import {
   analyzeSheetCleanup,
   analyzeWhitespaceCleanup,
   applySheetProposal,
+  applyWorkbookProposal,
   buildDeterministicFormulaProposal,
   buildFormulaProposalWithLocalOllama,
   parseFormattedCurrencyOrNumber,
   parseNonIsoDateToIso,
   revertSheetProposal,
+  revertWorkbookProposal,
 } from './sheetAdvisorEngine'
 import type { WorkbookSheet } from '../types'
 
@@ -468,7 +470,8 @@ describe('Sheet Cleanup Advisor (4 deterministic analyzers) + Reversible Apply/R
     expect(dupProp.removedRowIndices).toEqual([2])
     // Locking row 4 (shifted row) blocks deduplication cleanly
     const lockedBelow = lockRange(withFormula, 'A4:A4')
-    const blocked = applySheetProposal(lockedBelow, dupProp)
+    const lockedDupProp = analyzeDuplicateRows(lockedBelow)!
+    const blocked = applySheetProposal(lockedBelow, lockedDupProp)
     expect(blocked.appliedCount).toBe(0)
     expect(blocked.skippedLockedCells.length).toBeGreaterThan(0)
 
@@ -504,5 +507,60 @@ describe('Sheet Cleanup Advisor (4 deterministic analyzers) + Reversible Apply/R
     const staleRes = applySheetProposal(mutatedBeforeApply, pctTargetRow)
     expect(staleRes.appliedCount).toBe(0)
     expect(staleRes.staleReason).toContain('E4')
+
+    // 6. Row-level IF uses destination row when inside data range
+    const ifProp = buildDeterministicFormulaProposal(
+      withFormula,
+      'if Price > 8 then High else Low',
+      { targetCell: 'E4' },
+    )
+    expect(ifProp.formula).toBe('=IF(C4>8, "High", "Low")')
+
+    // 7. Cell revert preserves later unrelated formatting (e.g. bold) and subsequent sheet growth
+    const fmtSheet = sheetFromMatrix([['Amount'], ['$100.00']])
+    const numProp = analyzeCurrencyNumberNormalization(fmtSheet)!
+    const appliedNum = applySheetProposal(fmtSheet, numProp)
+    const userBoldedAndGrown: WorkbookSheet = {
+      ...appliedNum.sheet,
+      rowCount: appliedNum.sheet.rowCount + 20,
+      cells: {
+        ...appliedNum.sheet.cells,
+        A2: {
+          ...appliedNum.sheet.cells.A2!,
+          style: { ...appliedNum.sheet.cells.A2!.style, bold: true },
+        },
+      },
+    }
+    const revNum = revertSheetProposal(userBoldedAndGrown, appliedNum.appliedProposal)
+    expect(revNum.revertedCount).toBe(1)
+    expect(revNum.sheet.cells.A2?.value).toBe('$100.00')
+    expect(revNum.sheet.cells.A2?.style?.bold).toBe(true)
+    expect(revNum.sheet.rowCount).toBe(userBoldedAndGrown.rowCount)
+
+    // 8. Workbook-aware dedupe shifts cross-sheet formulas and named ranges, and reverts cleanly
+    const dataSheet = { ...withFormula, id: 'data-sheet', name: 'Data' }
+    const summarySheet = {
+      ...upsertCell(createBlankWorkbook('Summary').workbook.sheets[0], 'A1', '=Data!D4'),
+      id: 'summary-sheet',
+      name: 'Summary',
+    }
+    const wbDoc = {
+      ...createBlankWorkbook('CrossSheet'),
+      workbook: {
+        activeSheetId: 'data-sheet',
+        sheets: [dataSheet, summarySheet],
+        namedRanges: [{ id: 'nr-1', name: 'AllPrices', sheetId: 'data-sheet', range: 'C2:C4' }],
+      },
+    }
+    const wbDup = analyzeDuplicateRows(dataSheet)!
+    const wbApplied = applyWorkbookProposal(wbDoc, wbDup)
+    expect(wbApplied.appliedCount).toBe(1)
+    expect(wbApplied.document.workbook.sheets[1].cells.A1?.value).toBe('=Data!D3')
+    expect(wbApplied.document.workbook.namedRanges?.[0].range).toBe('C2:C3')
+
+    const wbReverted = revertWorkbookProposal(wbApplied.document, wbApplied.appliedProposal)
+    expect(wbReverted.revertedCount).toBe(1)
+    expect(wbReverted.document.workbook.sheets[1].cells.A1?.value).toBe('=Data!D4')
+    expect(wbReverted.document.workbook.namedRanges?.[0].range).toBe('C2:C4')
   })
 })

@@ -1,8 +1,11 @@
+import { useEffect, useState } from 'react'
 import type React from 'react'
 import styled, { css } from 'styled-components'
 import { ArrowUpRight, Table2, X } from 'lucide-react'
 import { PlatformIcon } from '@purescience/platform-ui/components/chrome/PlatformIcon'
 import type { PivotDrillDownResult } from '../lib/pivotEngine'
+
+const DRILLDOWN_PAGE_SIZE = 50
 
 export interface PivotDrillDownDrawerProps {
   result: PivotDrillDownResult
@@ -15,6 +18,22 @@ export function PivotDrillDownDrawer({
   onJumpToSourceRow,
   onClose,
 }: PivotDrillDownDrawerProps): React.ReactElement {
+  const [page, setPage] = useState(0)
+  useEffect(() => {
+    setPage(0)
+  }, [result.pivotCell, result.sourceSheetId, result.rows.length])
+
+  const totalPages = Math.max(
+    1,
+    Math.ceil(result.rows.length / DRILLDOWN_PAGE_SIZE),
+  )
+  const safePage = Math.min(page, totalPages - 1)
+  const pageStart = safePage * DRILLDOWN_PAGE_SIZE
+  const visibleRows = result.rows.slice(
+    pageStart,
+    pageStart + DRILLDOWN_PAGE_SIZE,
+  )
+
   const groupTitle = result.colLabel
     ? `${result.rowLabel} · ${result.colLabel}`
     : result.rowLabel
@@ -73,7 +92,7 @@ export function PivotDrillDownDrawer({
               </tr>
             </thead>
             <tbody>
-              {result.rows.map(row => (
+              {visibleRows.map(row => (
                 <tr key={row.rowIndex}>
                   <RowNumCell>#{row.rowNumber}</RowNumCell>
                   {row.values.map((val, idx) => (
@@ -98,6 +117,32 @@ export function PivotDrillDownDrawer({
           </Table>
         )}
       </TableWrap>
+
+      {totalPages > 1 && (
+        <PagerBar aria-label="Drill-down pagination">
+          <span>
+            Showing {pageStart + 1}–
+            {Math.min(pageStart + DRILLDOWN_PAGE_SIZE, result.rows.length)} of{' '}
+            {result.rows.length} rows
+          </span>
+          <PagerActions>
+            <TextBtn
+              type="button"
+              disabled={safePage === 0}
+              onClick={() => setPage(p => Math.max(0, p - 1))}
+            >
+              Prev
+            </TextBtn>
+            <TextBtn
+              type="button"
+              disabled={safePage >= totalPages - 1}
+              onClick={() => setPage(p => Math.min(totalPages - 1, p + 1))}
+            >
+              Next
+            </TextBtn>
+          </PagerActions>
+        </PagerBar>
+      )}
     </Drawer>
   )
 }
@@ -349,4 +394,22 @@ const JumpBtn = styled.button`
     min-height: 44px;
     padding: 0 10px;
   }
+`
+
+const PagerBar = styled.div`
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  border-top: 1px solid var(--n-line, var(--pure-chrome-line));
+  background: var(--n-panel, var(--pure-chrome-bar));
+  color: var(--n-soft, var(--pure-chrome-soft));
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+`
+
+const PagerActions = styled.div`
+  display: inline-flex;
+  gap: 4px;
 `
